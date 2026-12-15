@@ -145,6 +145,10 @@ func (d *summaryDisplayer) StringPayload(f format.Format) string {
 		body = strings.Join(multipleFailures, cs.String("\n――――――――――――\n\n").Color(cs.Gray()).Faint().String())
 	}
 
+	if actors := d.formatActors(f); actors != "" {
+		body = body + "\n" + actors
+	}
+
 	footer := d.formatFooter(f)
 	if footer == "" {
 		return body
@@ -158,6 +162,29 @@ func (d *summaryDisplayer) formatRawLog(f format.Format) string {
 		return stripANSI(d.summary.RawLog)
 	}
 	return d.summary.RawLog
+}
+
+func (d *summaryDisplayer) formatActors(f format.Format) string {
+	a := d.summary.Actors
+	if a == nil {
+		return ""
+	}
+	var lines []string
+	add := func(label, val string) {
+		if val == "" {
+			return
+		}
+		if f == format.Markdown {
+			lines = append(lines, fmt.Sprintf("**%s:** %s", label, val))
+		} else {
+			lines = append(lines, fmt.Sprintf("%s: %s", label, val))
+		}
+	}
+	add("Created by", a.CreatedBy)
+	add("Confirmed by", a.ConfirmedBy)
+	add("Canceled by", a.CanceledBy)
+	add("Discarded by", a.DiscardedBy)
+	return strings.Join(lines, "\n")
 }
 
 // formatFooter renders the elapsed time, call-to-action, and run URL when present.

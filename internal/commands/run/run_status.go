@@ -24,6 +24,7 @@ type StatusOpts struct {
 	Client       *client.Client
 	Organization string
 	ID           string
+	Details      bool
 }
 
 // NewCmdRunStatus creates the `run status` command.
@@ -58,6 +59,12 @@ func NewCmdRunStatus(inv *cmd.Invocation) *cmd.Command {
 					Name:        "organization",
 					Description: "Organization name (defaults to profile or terraform cloud config context)",
 					Value:       flagvalue.Simple("", &organization),
+				},
+				{
+					Name:          "details",
+					Description:   "Include run actors (created/confirmed/canceled/discarded by), policy evaluations, and run tasks even when the run succeeded.",
+					Value:         flagvalue.Simple(false, &opts.Details),
+					IsBooleanFlag: true,
 				},
 			},
 		},
@@ -105,7 +112,9 @@ func runStatus(ctx context.Context, opts *StatusOpts) error {
 		return err
 	}
 
-	summary, err := client.NewRunSummary(ctx, opts.Client, runID)
+	summary, err := client.NewRunSummaryWithOptions(ctx, opts.Client, runID, client.SummaryOptions{
+		IncludeDetails: opts.Details,
+	})
 	if err != nil {
 		return err
 	}
