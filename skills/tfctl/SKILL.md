@@ -114,6 +114,10 @@ tfctl api /organizations/{organization}/workspaces --all --jq '.data[] | select(
 # Count resources by status (e.g., runs by status)
 tfctl api /workspaces/{workspace}/runs -p workspace=NAME --all --jq '[.data[] | .attributes.status] | group_by(.) | map({status: .[0], count: length})'
 
+# Show plan or apply logs (credentials are masked; default is the apply log if apply started, else the plan log)
+tfctl run logs NAME_OR_ID --plan                  # or --apply; add --raw for unformatted log lines
+tfctl run logs RUN_ID --follow --timeout 10m      # stream until the phase finishes; --timeout requires --follow
+
 # Get log URL for a completed run
 # Note: run.log-read-url is null on completed runs — the URL lives on plan/apply.
 tfctl api /runs/RUN_ID --jq '.data.relationships | {plan: .plan.data.id, apply: .apply.data.id}'
