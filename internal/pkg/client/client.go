@@ -252,7 +252,7 @@ type loggingTransport struct {
 
 func (t *loggingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	startTime := time.Now()
-	t.logger.Debug("HTTP request", "method", req.Method, "url", req.URL.String())
+	t.logger.Debug("HTTP request", "method", req.Method, "url", sanitizeLogURL(req.URL))
 	resp, err := t.inner.RoundTrip(req)
 	duration := time.Since(startTime)
 
@@ -262,4 +262,24 @@ func (t *loggingTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		t.logger.Debug("HTTP request error", "error", err)
 	}
 	return resp, err
+}
+
+// sanitizeLogURL strips query strings that may carry presigned credentials
+// (e.g. X-Amz-Signature on archivist/S3 URLs) before writing debug logs.
+func sanitizeLogURL(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if u.RawQuery == "" {
+		return u.String()
+	}
+	q := u.RawQuery
+	for _, marker := range []string{"Signature=", "X-Amz-Security-Token=", "token="} {
+		if strings.Contains(q, marker) {
+			copyURL := *u
+			copyURL.RawQuery = "(redacted)"
+			return copyURL.String()
+		}
+	}
+	return u.String()
 }

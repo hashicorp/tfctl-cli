@@ -398,4 +398,71 @@ func TestNilRedactorIsDisabled(t *testing.T) {
 	if r.Count() != 0 {
 		t.Errorf("Count() = %d, want 0", r.Count())
 	}
+	if got := r.MaskText("anything"); got != "anything" {
+		t.Errorf("MaskText() = %v, want unchanged", got)
+	}
+}
+
+func TestMaskText(t *testing.T) {
+	t.Parallel()
+
+	signedURL := "https://archivist.terraform.io/v1/object/abc?X-Amz-Signature=deadbeef1234"
+	tfToken := "abcdefgh123456.atlasv1.abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
+	awsKey := "AKIAIOSFODNN7EXAMPLE"
+
+	t.Run("strict masks signed URLs, tokens, and AWS keys", func(t *testing.T) {
+		t.Parallel()
+		r := New(ModeStrict)
+		input := "Downloading " + signedURL + "\nToken: " + tfToken + "\nKey: " + awsKey + "\nSafe line."
+		got := r.MaskText(input)
+		if got == input {
+			t.Fatal("expected MaskText to redact sensitive values")
+		}
+		for _, secret := range []string{signedURL, tfToken, awsKey} {
+			if contains(got, secret) {
+				t.Errorf("MaskText left secret %q unmasked in %q", secret, got)
+			}
+		}
+		if !contains(got, "Safe line.") {
+			t.Errorf("MaskText altered safe text: %q", got)
+		}
+		if r.Count() == 0 {
+			t.Errorf("expected Count() > 0 after masking")
+		}
+	})
+
+	t.Run("known masks signed URLs only", func(t *testing.T) {
+		t.Parallel()
+		r := New(ModeKnown)
+		input := "URL=" + signedURL + " AWS=" + awsKey
+		got := r.MaskText(input)
+		if contains(got, signedURL) {
+			t.Errorf("expected signed URL masked in ModeKnown: %q", got)
+		}
+		if !contains(got, awsKey) {
+			t.Errorf("expected heuristic token preserved in ModeKnown: %q", got)
+		}
+	})
+
+	t.Run("off leaves text untouched", func(t *testing.T) {
+		t.Parallel()
+		r := New(ModeOff)
+		input := "URL=" + signedURL + " AWS=" + awsKey
+		if got := r.MaskText(input); got != input {
+			t.Errorf("ModeOff altered text: %q", got)
+		}
+	})
+}
+
+func contains(s, sub string) bool {
+	return len(sub) == 0 || (len(s) >= len(sub) && indexOf(s, sub) >= 0)
+}
+
+func indexOf(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
 }

@@ -5,17 +5,15 @@ package client
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"slices"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/hashicorp/go-tfe/v2/api/models"
 	"github.com/microsoft/kiota-abstractions-go/serialization"
+
+	"github.com/hashicorp/tfctl-cli/internal/pkg/logging"
 )
 
 // RunSummary is the result of inspecting a Terraform Cloud run.
@@ -139,7 +137,7 @@ func NewRunSummary(ctx context.Context, c *Client, runID string) (*RunSummary, e
 		}
 	}
 
-	result, err := buildRunSummary(ctx, c, runID, *status, confirmable)
+	result, err := buildRunSummary(ctx, c, runID, run.GetData(), *status, confirmable)
 	if err != nil {
 		return nil, err
 	}
@@ -152,7 +150,11 @@ func NewRunSummary(ctx context.Context, c *Client, runID string) (*RunSummary, e
 // RunAppURL returns the HCP Terraform UI URL for a run. It is the single source
 // of the URL format shared by `run status` and `run start --wait`.
 func (c *Client) RunAppURL(org, workspaceName, runID string) string {
-	return fmt.Sprintf("https://%s/app/%s/workspaces/%s/runs/%s", c.BaseURL.Host, org, workspaceName, runID)
+	scheme := "https"
+	if c != nil && c.BaseURL != nil && c.BaseURL.Scheme != "" {
+		scheme = c.BaseURL.Scheme
+	}
+	return fmt.Sprintf("%s://%s/app/%s/workspaces/%s/runs/%s", scheme, c.BaseURL.Host, org, workspaceName, runID)
 }
 
 // resolveRunURL best-effort builds the run's UI URL by resolving its workspace
@@ -170,6 +172,7 @@ func (c *Client) resolveRunURL(ctx context.Context, rel models.Runs_relationship
 
 	resp, err := c.TFE.API.Workspaces().ByWorkspace_id(wsID).Get(ctx, nil)
 	if err != nil {
+		logging.FromContext(ctx).Debug("failed to resolve workspace for run URL", "workspace_id", wsID, "run_id", runID, "error", err)
 		return ""
 	}
 	ws, ok := resp.GetData().(*models.Workspaces)
@@ -230,7 +233,7 @@ func elapsedFromTimestamps(createdAt *time.Time, ts models.Runs_attributes_statu
 	return d.Round(time.Second)
 }
 
-func buildRunSummary(ctx context.Context, c *Client, runID string, status models.Runs_attributes_status, confirmable bool) (*RunSummary, error) {
+func buildRunSummary(ctx context.Context, c *Client, runID string, runData models.Runsable, status models.Runs_attributes_status, confirmable bool) (*RunSummary, error) {
 	result := &RunSummary{
 		RunID:  runID,
 		Status: status.String(),
@@ -272,7 +275,7 @@ func buildRunSummary(ctx context.Context, c *Client, runID string, status models
 
 	case models.ERRORED_RUNS_ATTRIBUTES_STATUS:
 		result.Message = "Run errored"
-		if err := populateErroredSummary(ctx, c, runID, result); err != nil {
+		if err := populateErroredSummary(ctx, c, runID, runData, result); err != nil {
 			return nil, err
 		}
 
@@ -303,7 +306,7 @@ func populatePolicySummary(ctx context.Context, c *Client, runID string, result 
 	return populateTaskStageSummary(ctx, c, runID, result)
 }
 
-func populateErroredSummary(ctx context.Context, c *Client, runID string, result *RunSummary) error {
+func populateErroredSummary(ctx context.Context, c *Client, runID string, runData models.Runsable, result *RunSummary) error {
 	plan, err := c.TFE.API.Runs().ById(runID).Plan().Get(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("fetching plan for run %s: %w", runID, err)
@@ -316,7 +319,7 @@ func populateErroredSummary(ctx context.Context, c *Client, runID string, result
 		if logURL == nil {
 			return fmt.Errorf("plan for run %s has no log URL", runID)
 		}
-		return populateLogDiagnostics(result, *logURL)
+		return populateLogDiagnostics(ctx, c, result, *logURL)
 	}
 
 	// Check legacy policy checks.
@@ -336,12 +339,15 @@ func populateErroredSummary(ctx context.Context, c *Client, runID string, result
 	}
 
 	result.Phase = "apply"
-	runData, err := c.TFE.API.Runs().ById(runID).Get(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("fetching run %s: %w", runID, err)
+	if runData == nil {
+		fetched, err := c.TFE.API.Runs().ById(runID).Get(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("fetching run %s: %w", runID, err)
+		}
+		runData = fetched.GetData()
 	}
 
-	relationships := runData.GetData().GetRelationships()
+	relationships := runData.GetRelationships()
 	if relationships == nil {
 		return fmt.Errorf("run %s has no relationships", runID)
 	}
@@ -361,7 +367,7 @@ func populateErroredSummary(ctx context.Context, c *Client, runID string, result
 	if logURL == nil {
 		return fmt.Errorf("apply %s has no log URL", applyID)
 	}
-	return populateLogDiagnostics(result, *logURL)
+	return populateLogDiagnostics(ctx, c, result, *logURL)
 }
 
 // populatePolicyCheckSummary handles the legacy Sentinel policy check path.
@@ -631,8 +637,8 @@ func fetchTaskResult(ctx context.Context, c *Client, trID string) (*TaskResult, 
 	return tr, nil
 }
 
-func populateLogDiagnostics(result *RunSummary, logURL string) error {
-	logContent, err := FetchLog(logURL)
+func populateLogDiagnostics(ctx context.Context, c *Client, result *RunSummary, logURL string) error {
+	logContent, err := c.FetchLog(ctx, logURL)
 	if err != nil {
 		return err
 	}
@@ -641,73 +647,7 @@ func populateLogDiagnostics(result *RunSummary, logURL string) error {
 	if len(diags) > 0 {
 		result.Diagnostics = diags
 	} else {
-		result.RawLog = logContent
+		result.RawLog = FormatLog(logContent)
 	}
 	return nil
-}
-
-// FetchLog fetches the raw log content from an archivist log-read-url.
-// The URL is self-authenticating so no additional auth headers are needed.
-func FetchLog(logURL string) (string, error) {
-	resp, err := http.Get(logURL) //nolint:gosec
-	if err != nil {
-		return "", fmt.Errorf("fetching log: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("fetching log: HTTP %d", resp.StatusCode)
-	}
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("reading log body: %w", err)
-	}
-
-	return string(body), nil
-}
-
-// ParseDiagnostics attempts to extract diagnostics from log output.
-// It detects structured logs (JSON lines after the first 3 lines) and parses them.
-func ParseDiagnostics(logContent string) []Diagnostic {
-	lines := strings.Split(strings.TrimSpace(logContent), "\n")
-	if len(lines) <= 3 {
-		return nil
-	}
-
-	structured := false
-	for _, line := range lines[3:] {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		if json.Valid([]byte(line)) {
-			structured = true
-			break
-		}
-		break
-	}
-
-	if !structured {
-		return nil
-	}
-
-	var diags []Diagnostic
-	for _, line := range lines[3:] {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-
-		var entry jsonLog
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
-			continue
-		}
-
-		if entry.Type == "diagnostic" && entry.Diagnostic != nil {
-			diags = append(diags, *entry.Diagnostic)
-		}
-	}
-
-	return diags
 }

@@ -196,3 +196,143 @@ func Test_PopulatePolicyCheckSummary(t *testing.T) {
 		t.Errorf("got %q, want %q", result.PolicyCheckLog, wantBody)
 	}
 }
+
+func TestParseDiagnostics_MoreThanThreeHeaderLines(t *testing.T) {
+	t.Parallel()
+
+	log := "\x02Running plan in Terraform Enterprise...\n" +
+		"Preparing the remote backend...\n" +
+		"Terraform v1.10.0\n" +
+		"on linux_amd64\n" +
+		"Initializing plugins and modules...\n" +
+		`{"@level":"info","@message":"Terraform 1.10.0","type":"version"}` + "\n" +
+		`{"@level":"error","@message":"Error: Invalid resource","type":"diagnostic","diagnostic":{"severity":"error","summary":"Invalid resource","detail":"Bad config."}}` + "\n" +
+		"Operation failed: failed running terraform plan (exit 1)\x03"
+
+	diags := ParseDiagnostics(log)
+	if len(diags) != 1 {
+		t.Fatalf("expected 1 diagnostic with >3 header lines, got %d", len(diags))
+	}
+	if diags[0].Summary != "Invalid resource" {
+		t.Errorf("got summary %q, want %q", diags[0].Summary, "Invalid resource")
+	}
+}
+
+func TestFormatLog_StructuredJSONLines(t *testing.T) {
+	t.Parallel()
+
+	raw := "\x02Terraform v1.10.0\n" +
+		"on linux_amd64\n" +
+		`{"@level":"info","@message":"Terraform 1.10.0","type":"version","ui":"1.2"}` + "\n" +
+		`{"@level":"info","@message":"null_resource.demo: Creating...","type":"apply_start"}` + "\n" +
+		`{"@level":"info","@message":"Apply complete! Resources: 1 added, 0 changed, 0 destroyed.","type":"change_summary"}` + "\n" +
+		"Done\x03"
+
+	got := FormatLog(raw)
+	if got == raw {
+		t.Fatal("expected FormatLog to render structured JSON lines")
+	}
+	for _, want := range []string{
+		"Terraform v1.10.0",
+		"null_resource.demo: Creating...",
+		"Apply complete! Resources: 1 added, 0 changed, 0 destroyed.",
+		"Done",
+	} {
+		if !containsStr(got, want) {
+			t.Errorf("FormatLog missing %q in:\n%s", want, got)
+		}
+	}
+	for _, unwanted := range []string{"\x02", "\x03", `"@level"`, `"apply_start"`} {
+		if containsStr(got, unwanted) {
+			t.Errorf("FormatLog kept raw artifact %q in:\n%s", unwanted, got)
+		}
+	}
+}
+
+func TestClientFetchLog_HonorsContextAndOmitsAuth(t *testing.T) {
+	t.Parallel()
+
+	var gotAuth string
+	logSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		fmt.Fprint(w, "hello log")
+	}))
+	t.Cleanup(logSrv.Close)
+
+	c, err := New(context.Background(), logSrv.URL, "secret-api-token", nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	got, err := c.FetchLog(context.Background(), logSrv.URL+"/signed/log")
+	if err != nil {
+		t.Fatalf("FetchLog: %v", err)
+	}
+	if got != "hello log" {
+		t.Errorf("got %q, want %q", got, "hello log")
+	}
+	if gotAuth != "" {
+		t.Errorf("expected no Authorization header on archivist log fetch, got %q", gotAuth)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := c.FetchLog(canceledCtx, logSrv.URL+"/signed/log"); err == nil {
+		t.Fatal("expected error for canceled context")
+	}
+}
+
+func TestNewRunSummary_ApplyErrorFetchesRunOnce(t *testing.T) {
+	t.Parallel()
+
+	logSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"@level":"error","@message":"Error: apply boom","type":"diagnostic","diagnostic":{"severity":"error","summary":"apply boom","detail":"boom detail"}}`)
+	}))
+	t.Cleanup(logSrv.Close)
+
+	runFetches := 0
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.api+json")
+		switch r.URL.Path {
+		case "/api/v2/runs/run-once":
+			runFetches++
+			fmt.Fprint(w, `{"data":{"id":"run-once","type":"runs","attributes":{"status":"errored"},"relationships":{"apply":{"data":{"id":"apply-1","type":"applies"}}}}}`)
+		case "/api/v2/runs/run-once/plan":
+			fmt.Fprint(w, `{"data":{"id":"plan-1","type":"plans","attributes":{"status":"finished"}}}`)
+		case "/api/v2/runs/run-once/policy-checks":
+			fmt.Fprint(w, `{"data":[]}`)
+		case "/api/v2/runs/run-once/task-stages":
+			fmt.Fprint(w, `{"data":[]}`)
+		case "/api/v2/applies/apply-1":
+			fmt.Fprintf(w, `{"data":{"id":"apply-1","type":"applies","attributes":{"status":"errored","log-read-url":%q}}}`, logSrv.URL)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(apiSrv.Close)
+
+	c, err := New(context.Background(), apiSrv.URL, "test-token", nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	summary, err := NewRunSummary(context.Background(), c, "run-once")
+	if err != nil {
+		t.Fatalf("NewRunSummary: %v", err)
+	}
+	if runFetches != 1 {
+		t.Errorf("expected GET /runs/run-once to be called once, got %d", runFetches)
+	}
+	if summary.Phase != "apply" || len(summary.Diagnostics) != 1 {
+		t.Errorf("unexpected summary: %+v", summary)
+	}
+}
+
+func containsStr(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}

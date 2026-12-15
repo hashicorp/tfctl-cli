@@ -13,6 +13,7 @@ import (
 	"github.com/hashicorp/tfctl-cli/internal/pkg/client"
 	"github.com/hashicorp/tfctl-cli/internal/pkg/format"
 	"github.com/hashicorp/tfctl-cli/internal/pkg/iostreams"
+	"github.com/hashicorp/tfctl-cli/internal/pkg/redact"
 )
 
 // summaryDisplayer implements format.Displayer and format.StringPayload.
@@ -24,12 +25,52 @@ type summaryDisplayer struct {
 var (
 	_ format.Displayer     = (*summaryDisplayer)(nil)
 	_ format.StringPayload = (*summaryDisplayer)(nil)
+	_ format.Redactable    = (*summaryDisplayer)(nil)
 )
 
 func (d *summaryDisplayer) DefaultFormat() format.Format { return format.Pretty }
 func (d *summaryDisplayer) Payload() any                 { return d.summary }
 func (d *summaryDisplayer) FieldTemplates() []format.Field {
 	return nil
+}
+
+// Redacted returns a copy of the displayer whose run summary text fields have
+// been masked for sensitive values.
+func (d *summaryDisplayer) Redacted(r *redact.Redactor) format.Displayer {
+	if !r.Enabled() || d.summary == nil {
+		return d
+	}
+
+	copied := *d.summary
+	copied.RawLog = r.MaskText(copied.RawLog)
+	copied.PolicyCheckLog = r.MaskText(copied.PolicyCheckLog)
+
+	if len(copied.Diagnostics) > 0 {
+		diags := make([]client.Diagnostic, len(copied.Diagnostics))
+		for i, diag := range copied.Diagnostics {
+			diag.Summary = r.MaskText(diag.Summary)
+			diag.Detail = r.MaskText(diag.Detail)
+			if diag.Snippet != nil {
+				snip := *diag.Snippet
+				snip.Code = r.MaskText(snip.Code)
+				diag.Snippet = &snip
+			}
+			diags[i] = diag
+		}
+		copied.Diagnostics = diags
+	}
+
+	if len(copied.TaskResults) > 0 {
+		tasks := make([]client.TaskResult, len(copied.TaskResults))
+		for i, tr := range copied.TaskResults {
+			tr.Message = r.MaskText(tr.Message)
+			tr.URL = r.MaskText(tr.URL)
+			tasks[i] = tr
+		}
+		copied.TaskResults = tasks
+	}
+
+	return &summaryDisplayer{summary: &copied, io: d.io}
 }
 
 // StringPayload returns pre-formatted output tailored to the given format.

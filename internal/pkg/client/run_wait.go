@@ -29,13 +29,13 @@ const (
 // defaultPollInterval is how often run is polled when no interval is set.
 const defaultPollInterval = 3 * time.Second
 
-// classifyRunStatus maps a run status string, plus whether the run is awaiting a
+// ClassifyRunStatus maps a run status string, plus whether the run is awaiting a
 // manual apply confirmation, to a wait outcome. Statuses not listed are treated
 // as in-progress so the poller keeps waiting; auto-apply runs transition through
 // planned/confirmed/applying on their own. A run that is confirmable has finished
 // planning but will not proceed without a human, so we stop there rather than
 // block forever on a non-auto-apply workspace.
-func classifyRunStatus(status string, confirmable bool) RunOutcome {
+func ClassifyRunStatus(status string, confirmable bool) RunOutcome {
 	switch status {
 	case "applied", "planned_and_finished", "planned_and_saved":
 		return RunSucceeded
@@ -46,6 +46,10 @@ func classifyRunStatus(status string, confirmable bool) RunOutcome {
 		return RunAwaitingConfirm
 	}
 	return RunInProgress
+}
+
+func classifyRunStatus(status string, confirmable bool) RunOutcome {
+	return ClassifyRunStatus(status, confirmable)
 }
 
 // PollRunUntilTerminated polls the run indefinitely until it reaches a settled state

@@ -19,6 +19,7 @@ import (
 	"github.com/hashicorp/tfctl-cli/internal/pkg/cmd"
 	"github.com/hashicorp/tfctl-cli/internal/pkg/format"
 	"github.com/hashicorp/tfctl-cli/internal/pkg/iostreams"
+	"github.com/hashicorp/tfctl-cli/internal/pkg/redact"
 )
 
 func route(r *http.Request) string {
@@ -928,4 +929,32 @@ func TestSampleRunSummary_AllFailureTypes(t *testing.T) {
 	// Should have dividers between all four sections.
 	divider := "――――――――――――"
 	assert.GreaterOrEqual(t, strings.Count(result, divider), 3)
+}
+
+func TestSummaryDisplayer_RedactsSecrets(t *testing.T) {
+	t.Parallel()
+
+	secretURL := "https://archivist.terraform.io/v1/object/xyz?X-Amz-Signature=supersecret"
+	awsKey := "AKIAIOSFODNN7EXAMPLE"
+
+	io := iostreams.Test()
+	out := format.New(io)
+	out.SetRedactor(redact.New(redact.ModeStrict))
+
+	disp := &summaryDisplayer{
+		summary: &client.RunSummary{
+			RunID:          "run-sec",
+			Status:         "errored",
+			Message:        "Run errored",
+			RawLog:         "fetching " + secretURL + " with key " + awsKey,
+			PolicyCheckLog: "leaked " + awsKey,
+		},
+		io: io,
+	}
+
+	require.NoError(t, out.Display(disp))
+	assert.NotContains(t, io.Output.String(), secretURL)
+	assert.NotContains(t, io.Output.String(), awsKey)
+	assert.Contains(t, io.Output.String(), redact.Placeholder)
+	assert.Contains(t, io.Error.String(), "masked")
 }

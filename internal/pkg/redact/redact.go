@@ -187,17 +187,7 @@ var valueDetectors = []struct {
 		// Signed URLs for archivist, S3, or GCS. Presigned query parameters are
 		// the credential.
 		reason: "signed-url",
-		match: func(s string) bool {
-			if !strings.HasPrefix(s, "http://") && !strings.HasPrefix(s, "https://") {
-				return false
-			}
-			for _, marker := range []string{"X-Amz-Signature=", "X-Goog-Signature=", "&Signature=", "?Signature=", "archivist.terraform.io"} {
-				if strings.Contains(s, marker) {
-					return true
-				}
-			}
-			return false
-		},
+		match:  isSignedURL,
 	},
 	{reason: "private-key", match: rePrivateKey.MatchString},
 	{reason: "jwt", match: reJWT.MatchString},
@@ -214,7 +204,28 @@ var (
 	reVaultToken     = regexp.MustCompile(`^hv[sbr]\.[A-Za-z0-9_-]{20,}$`)
 	reGitHubToken    = regexp.MustCompile(`^gh[pousr]_[A-Za-z0-9]{20,}$`)
 	reAWSAccessKeyID = regexp.MustCompile(`^(AKIA|ASIA)[0-9A-Z]{16}$`)
+
+	// Inline patterns used by MaskText for free-form logs and diagnostics.
+	reInlineURL            = regexp.MustCompile(`https?://[^\s"'<>()]+`)
+	reInlinePrivateKey     = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	reInlineJWT            = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
+	reInlineTerraformToken = regexp.MustCompile(`\b[A-Za-z0-9]{14}\.(atlasv1|hcp)\.[A-Za-z0-9_-]{40,}\b`)
+	reInlineVaultToken     = regexp.MustCompile(`\bhv[sbr]\.[A-Za-z0-9_-]{20,}\b`)
+	reInlineGitHubToken    = regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{20,}\b`)
+	reInlineAWSAccessKeyID = regexp.MustCompile(`\b(AKIA|ASIA)[0-9A-Z]{16}\b`)
 )
+
+func isSignedURL(s string) bool {
+	if !strings.HasPrefix(s, "http://") && !strings.HasPrefix(s, "https://") {
+		return false
+	}
+	for _, marker := range []string{"X-Amz-Signature=", "X-Goog-Signature=", "&Signature=", "?Signature=", "archivist.terraform.io"} {
+		if strings.Contains(s, marker) {
+			return true
+		}
+	}
+	return false
+}
 
 // Redactor masks sensitive values in a decoded JSON tree. A Redactor records
 // which fields it masked so that a command can tell the user what was hidden.
@@ -336,6 +347,49 @@ func (r *Redactor) ApplyRow(row map[string]any) map[string]any {
 		return row
 	}
 	return masked
+}
+
+// MaskText masks inline signed URLs and credential shapes in free-form text
+// such as plan/apply logs and policy check logs. Signed capability URLs are
+// masked in both ModeKnown and ModeStrict; heuristic credential shapes are
+// masked in ModeStrict only.
+func (r *Redactor) MaskText(text string) string {
+	if !r.Enabled() || text == "" {
+		return text
+	}
+
+	out := reInlineURL.ReplaceAllStringFunc(text, func(match string) string {
+		if isSignedURL(match) {
+			return r.mask("signed-url", "signed-url")
+		}
+		return match
+	})
+
+	if r.mode != ModeStrict {
+		return out
+	}
+
+	inlinePatterns := []struct {
+		field  string
+		reason string
+		re     *regexp.Regexp
+	}{
+		{field: "private-key", reason: "private-key", re: reInlinePrivateKey},
+		{field: "private-key", reason: "private-key", re: rePrivateKey},
+		{field: "jwt", reason: "jwt", re: reInlineJWT},
+		{field: "terraform-token", reason: "terraform-token", re: reInlineTerraformToken},
+		{field: "vault-token", reason: "vault-token", re: reInlineVaultToken},
+		{field: "github-token", reason: "github-token", re: reInlineGitHubToken},
+		{field: "aws-access-key-id", reason: "aws-access-key-id", re: reInlineAWSAccessKeyID},
+	}
+
+	for _, p := range inlinePatterns {
+		out = p.re.ReplaceAllStringFunc(out, func(_ string) string {
+			return r.mask(p.field, p.reason)
+		})
+	}
+
+	return out
 }
 
 // walk masks what must not be shown and reports whether it changed anything.
