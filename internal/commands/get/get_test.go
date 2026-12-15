@@ -60,14 +60,134 @@ func TestRunGet(t *testing.T) {
 		assert.Contains(t, err.Error(), "organization is required but not set")
 	})
 
-	t.Run("list runs not supported at top level", func(t *testing.T) {
+	t.Run("list plans not supported at top level", func(t *testing.T) {
 		t.Parallel()
 		io := iostreams.Test()
 		inv := cmdtest.NewInvocation(t, io, cmdtest.NewServer(t, cmdtest.RouteMap{}))
 
-		err := runGet(inv.ShutdownCtx, &Opts{Args: []string{"runs"}})
+		err := runGet(inv.ShutdownCtx, &Opts{Args: []string{"plans"}})
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "listing is not supported for runs")
+		assert.Contains(t, err.Error(), "listing is not supported for plans")
+	})
+
+	t.Run("list runs with org and filter", func(t *testing.T) {
+		t.Parallel()
+		io := iostreams.Test()
+		var gotQuery string
+		inv := cmdtest.NewInvocation(t, io, cmdtest.NewServer(t, cmdtest.RouteMap{
+			"GET /api/v2/organizations/my-org/runs": func(w http.ResponseWriter, r *http.Request) {
+				gotQuery = r.URL.Query().Get("filter[status_group]")
+				cmdtest.WriteJSONAPI(w, map[string]any{
+					"data": []any{
+						map[string]any{
+							"id":   "run-1",
+							"type": "runs",
+							"attributes": map[string]any{
+								"status":  "planned",
+								"message": "queued plan",
+							},
+						},
+					},
+				})
+			},
+		}))
+
+		c := NewCmdGet(inv)
+		root := &cmd.Command{Name: "tfctl"}
+		cmd.ConfigureRootCommand(inv, root)
+		root.AddChild(c)
+
+		exitCode := c.Run([]string{"runs", "-o", "my-org", "-f", "filter[status_group]=non_final"}, inv)
+		require.Equal(t, 0, exitCode, "stderr: %s", io.Error.String())
+		assert.Equal(t, "non_final", gotQuery)
+		assert.Contains(t, io.Output.String(), "run-1")
+		assert.Contains(t, io.Output.String(), "planned")
+	})
+
+	t.Run("list with --all --limit passes limit through", func(t *testing.T) {
+		t.Parallel()
+		io := iostreams.Test()
+		var serverURL string
+		srv := cmdtest.NewServer(t, cmdtest.RouteMap{
+			"GET /api/v2/organizations/my-org/runs": func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("page[number]") == "2" {
+					cmdtest.WriteJSONAPI(w, map[string]any{
+						"data": []any{
+							map[string]any{"id": "run-2", "type": "runs", "attributes": map[string]any{"status": "planning"}},
+							map[string]any{"id": "run-3", "type": "runs", "attributes": map[string]any{"status": "applying"}},
+						},
+						"links": map[string]any{"next": serverURL + "/api/v2/organizations/my-org/runs?page%5Bnumber%5D=3"},
+					})
+					return
+				}
+				cmdtest.WriteJSONAPI(w, map[string]any{
+					"data": []any{
+						map[string]any{"id": "run-1", "type": "runs", "attributes": map[string]any{"status": "planned"}},
+					},
+					"links": map[string]any{"next": serverURL + "/api/v2/organizations/my-org/runs?page%5Bnumber%5D=2"},
+				})
+			},
+		})
+		serverURL = srv.URL
+		inv := cmdtest.NewInvocation(t, io, srv)
+
+		c := NewCmdGet(inv)
+		root := &cmd.Command{Name: "tfctl"}
+		cmd.ConfigureRootCommand(inv, root)
+		root.AddChild(c)
+
+		exitCode := c.Run([]string{"runs", "-o", "my-org", "--all", "--limit", "2"}, inv)
+		require.Equal(t, 0, exitCode, "stderr: %s", io.Error.String())
+		assert.Contains(t, io.Output.String(), "run-1")
+		assert.Contains(t, io.Output.String(), "run-2")
+		assert.NotContains(t, io.Output.String(), "run-3")
+		assert.Contains(t, io.Error.String(), "output truncated to the first 2 record(s); increase --limit or narrow the results with filters")
+	})
+
+	t.Run("list with --limit without --all errors", func(t *testing.T) {
+		t.Parallel()
+		io := iostreams.Test()
+		inv := cmdtest.NewInvocation(t, io, cmdtest.NewServer(t, cmdtest.RouteMap{}))
+
+		c := NewCmdGet(inv)
+		root := &cmd.Command{Name: "tfctl"}
+		cmd.ConfigureRootCommand(inv, root)
+		root.AddChild(c)
+
+		exitCode := c.Run([]string{"runs", "-o", "my-org", "--limit", "5"}, inv)
+		assert.NotEqual(t, 0, exitCode)
+		assert.Contains(t, io.Error.String(), "--limit requires --all")
+	})
+
+	t.Run("list runs with repeated -f and comma-separated values", func(t *testing.T) {
+		t.Parallel()
+		io := iostreams.Test()
+		var gotStatus, gotTimeframe string
+		inv := cmdtest.NewInvocation(t, io, cmdtest.NewServer(t, cmdtest.RouteMap{
+			"GET /api/v2/organizations/my-org/runs": func(w http.ResponseWriter, r *http.Request) {
+				gotStatus = r.URL.Query().Get("filter[status]")
+				gotTimeframe = r.URL.Query().Get("filter[timeframe]")
+				cmdtest.WriteJSONAPI(w, map[string]any{
+					"data": []any{
+						map[string]any{
+							"id":         "run-1",
+							"type":       "runs",
+							"attributes": map[string]any{"status": "planned"},
+						},
+					},
+				})
+			},
+		}))
+
+		c := NewCmdGet(inv)
+		root := &cmd.Command{Name: "tfctl"}
+		cmd.ConfigureRootCommand(inv, root)
+		root.AddChild(c)
+
+		exitCode := c.Run([]string{"runs", "-o", "my-org", "-f", "filter[status]=planned,applying", "-f", "filter[timeframe]=last_week"}, inv)
+		require.Equal(t, 0, exitCode, "stderr: %s", io.Error.String())
+		assert.Equal(t, "planned,applying", gotStatus)
+		assert.Equal(t, "last_week", gotTimeframe)
 	})
 
 	t.Run("unknown resource type", func(t *testing.T) {

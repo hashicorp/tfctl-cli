@@ -160,7 +160,7 @@ By default, tfctl will redact the output of sensitive values from `api` command 
 
 Responses are JSON:API envelopes: `{data: {id, type, attributes, relationships}}` (or `data: [...]` for lists). To follow a link, read `data.relationships.<name>.data` which gives `{id, type}` or `null`. A `null` is final — there is no related resource.
 
-Pagination: default page 1. Add `--all` for all pages (cap 2000), or `--page-size N` / `--page-number N` for explicit control. For counts, use `--page-size 1 --jq '.meta.pagination.["total-count"]'`.
+Pagination: default page 1. Add `--all` for all pages (default cap 2000; use `--limit N` to override, and optionally `--page-size N`), or `--page-size N` / `--page-number N` for a single page. For counts, use `--page-size 1 --jq '.meta.pagination.["total-count"]'`.
 
 ## Mutations & batch updates
 

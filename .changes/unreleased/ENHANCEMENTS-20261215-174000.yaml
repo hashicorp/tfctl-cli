@@ -1,0 +1,6 @@
+# Copyright IBM Corp. 2026
+# SPDX-License-Identifier: MPL-2.0
+
+kind: ENHANCEMENTS
+body: "Added `tfctl get runs` support, `-f`/`--field` query filter pass-through on `tfctl get`, and `--limit` with a truncation warning when `--all` caps paginated results on `tfctl get` and `tfctl api`"
+time: 2026-12-15T17:40:00.000000+01:00
