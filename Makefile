@@ -127,6 +127,10 @@ check: go/fmt-check go/lint go/test
 e2e: bin
 	@bash e2e/test.sh
 
+.PHONY: e2e/local
+e2e/local:
+	@go test -count=1 -tags e2e -v ./e2e/faketfe
+
 # Help (make usage)
 .PHONY: help
 help:
@@ -150,6 +154,7 @@ help:
 	@echo " go/fmt           Format go code"
 	@echo " go/fmt-check     Check go code formatting"
 	@echo " e2e              Run the HCP Terraform end-to-end test"
+	@echo " e2e/local        Run the isolated local fake-TFE end-to-end test"
 	@echo ""
 	@echo "Release:"
 	@echo " gen/openapi      Update embedded OpenAPI spec"

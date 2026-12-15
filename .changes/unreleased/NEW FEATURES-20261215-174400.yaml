@@ -1,0 +1,6 @@
+# Copyright IBM Corp. 2026
+# SPDX-License-Identifier: MPL-2.0
+
+kind: NEW FEATURES
+body: "Added `tfctl run status --details` (showing actor usernames and full policy/task checks) and `tfctl run plan <run-id|workspace>` (defaulting to `/json-output-redacted` with `--unredacted` opt-in)"
+time: 2026-12-15T17:44:00.000000+01:00

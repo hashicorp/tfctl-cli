@@ -1,0 +1,6 @@
+# Copyright IBM Corp. 2026
+# SPDX-License-Identifier: MPL-2.0
+
+kind: NEW FEATURES
+body: "Added `tfctl run logs <run-id|workspace>` with `--plan`, `--apply`, `--raw`, `--follow`/`-f`, `--timeout`, and `--organization`/`-o` support, including Terraform JSON-UI formatting and output redaction"
+time: 2026-12-15T17:42:00.000000+01:00
