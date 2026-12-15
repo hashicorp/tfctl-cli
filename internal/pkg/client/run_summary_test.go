@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -238,12 +239,12 @@ func TestFormatLog_StructuredJSONLines(t *testing.T) {
 		"Apply complete! Resources: 1 added, 0 changed, 0 destroyed.",
 		"Done",
 	} {
-		if !containsStr(got, want) {
+		if !strings.Contains(got, want) {
 			t.Errorf("FormatLog missing %q in:\n%s", want, got)
 		}
 	}
 	for _, unwanted := range []string{"\x02", "\x03", `"@level"`, `"apply_start"`} {
-		if containsStr(got, unwanted) {
+		if strings.Contains(got, unwanted) {
 			t.Errorf("FormatLog kept raw artifact %q in:\n%s", unwanted, got)
 		}
 	}
@@ -326,13 +327,4 @@ func TestNewRunSummary_ApplyErrorFetchesRunOnce(t *testing.T) {
 	if summary.Phase != "apply" || len(summary.Diagnostics) != 1 {
 		t.Errorf("unexpected summary: %+v", summary)
 	}
-}
-
-func containsStr(s, sub string) bool {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
-	}
-	return false
 }

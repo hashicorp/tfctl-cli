@@ -148,10 +148,14 @@ func NewRunSummary(ctx context.Context, c *Client, runID string) (*RunSummary, e
 }
 
 // RunAppURL returns the HCP Terraform UI URL for a run. It is the single source
-// of the URL format shared by `run status` and `run start --wait`.
+// of the URL format shared by `run status` and `run start --wait`. It returns ""
+// when the client has no base URL.
 func (c *Client) RunAppURL(org, workspaceName, runID string) string {
+	if c == nil || c.BaseURL == nil {
+		return ""
+	}
 	scheme := "https"
-	if c != nil && c.BaseURL != nil && c.BaseURL.Scheme != "" {
+	if c.BaseURL.Scheme != "" {
 		scheme = c.BaseURL.Scheme
 	}
 	return fmt.Sprintf("%s://%s/app/%s/workspaces/%s/runs/%s", scheme, c.BaseURL.Host, org, workspaceName, runID)
@@ -643,10 +647,10 @@ func populateLogDiagnostics(ctx context.Context, c *Client, result *RunSummary, 
 		return err
 	}
 
-	diags := ParseDiagnostics(logContent)
-	if len(diags) > 0 {
-		result.Diagnostics = diags
-	} else {
+	result.Diagnostics = ParseDiagnostics(logContent)
+	// A warning does not explain a failure. Keep the log unless a structured
+	// error diagnostic does.
+	if !slices.ContainsFunc(result.Diagnostics, func(d Diagnostic) bool { return d.Severity == "error" }) {
 		result.RawLog = FormatLog(logContent)
 	}
 	return nil

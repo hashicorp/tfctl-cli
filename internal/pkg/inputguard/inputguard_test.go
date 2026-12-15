@@ -87,6 +87,11 @@ func TestRedactPath(t *testing.T) {
 			expected: "/v1/object/<redacted>",
 		},
 		{
+			name:     "archivist path with URL-safe token characters",
+			input:    "/_archivist/v1/object/dmF1-bHQ6_djE6/part",
+			expected: "/_archivist/v1/object/<redacted>/part",
+		},
+		{
 			name:     "projects path",
 			input:    "/organizations/my-org/projects",
 			expected: "/organizations/<redacted>/projects",

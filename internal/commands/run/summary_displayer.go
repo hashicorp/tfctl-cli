@@ -51,9 +51,19 @@ func (d *summaryDisplayer) Redacted(r *redact.Redactor) format.Displayer {
 		for i, diag := range copied.Diagnostics {
 			diag.Summary = r.MaskText(diag.Summary)
 			diag.Detail = r.MaskText(diag.Detail)
+			diag.Address = r.MaskText(diag.Address)
+			if diag.Range != nil {
+				rng := *diag.Range
+				rng.Filename = r.MaskText(rng.Filename)
+				diag.Range = &rng
+			}
 			if diag.Snippet != nil {
 				snip := *diag.Snippet
 				snip.Code = r.MaskText(snip.Code)
+				if snip.Context != nil {
+					snippetContext := r.MaskText(*snip.Context)
+					snip.Context = &snippetContext
+				}
 				diag.Snippet = &snip
 			}
 			diags[i] = diag
@@ -64,17 +74,17 @@ func (d *summaryDisplayer) Redacted(r *redact.Redactor) format.Displayer {
 	if len(copied.PolicyEvaluations) > 0 {
 		evals := make([]client.PolicyEvalResult, len(copied.PolicyEvaluations))
 		for i, eval := range copied.PolicyEvaluations {
+			eval.PolicySetName = r.MaskText(eval.PolicySetName)
 			eval.Error = r.MaskText(eval.Error)
 			if len(eval.Outcomes) > 0 {
 				outcomes := make([]client.PolicyOutcome, len(eval.Outcomes))
 				for j, oc := range eval.Outcomes {
+					oc.PolicyName = r.MaskText(oc.PolicyName)
 					oc.Description = r.MaskText(oc.Description)
 					if len(oc.Output) > 0 {
-						outLines := make([]string, len(oc.Output))
-						for k, line := range oc.Output {
-							outLines[k] = r.MaskText(line)
-						}
-						oc.Output = outLines
+						// Mask the lines as one text, because a private key
+						// block can span several elements.
+						oc.Output = strings.Split(r.MaskText(strings.Join(oc.Output, "\n")), "\n")
 					}
 					outcomes[j] = oc
 				}
@@ -88,6 +98,7 @@ func (d *summaryDisplayer) Redacted(r *redact.Redactor) format.Displayer {
 	if len(copied.TaskResults) > 0 {
 		tasks := make([]client.TaskResult, len(copied.TaskResults))
 		for i, tr := range copied.TaskResults {
+			tr.TaskName = r.MaskText(tr.TaskName)
 			tr.Message = r.MaskText(tr.Message)
 			tr.URL = r.MaskText(tr.URL)
 			tasks[i] = tr
@@ -104,6 +115,11 @@ func (d *summaryDisplayer) StringPayload(f format.Format) string {
 
 	if len(d.summary.Diagnostics) > 0 {
 		multipleFailures = append(multipleFailures, d.formatDiagnostics(f))
+		// A raw log next to diagnostics means that none of them is an error, so
+		// the cause of the failure is only in the log.
+		if d.summary.RawLog != "" {
+			multipleFailures = append(multipleFailures, d.formatRawLog(f))
+		}
 	}
 	if d.summary.PolicyCheckLog != "" {
 		multipleFailures = append(multipleFailures, d.formatPolicyChecks(f))
@@ -118,11 +134,7 @@ func (d *summaryDisplayer) StringPayload(f format.Format) string {
 	var body string
 	if len(multipleFailures) == 0 {
 		if d.summary.RawLog != "" {
-			if f == format.Markdown {
-				body = stripANSI(d.summary.RawLog)
-			} else {
-				body = d.summary.RawLog
-			}
+			body = d.formatRawLog(f)
 		} else {
 			body = d.summary.Message
 		}
@@ -138,6 +150,14 @@ func (d *summaryDisplayer) StringPayload(f format.Format) string {
 		return body
 	}
 	return body + "\n" + footer
+}
+
+// formatRawLog returns the run log, without ANSI codes when the format is Markdown.
+func (d *summaryDisplayer) formatRawLog(f format.Format) string {
+	if f == format.Markdown {
+		return stripANSI(d.summary.RawLog)
+	}
+	return d.summary.RawLog
 }
 
 // formatFooter renders the elapsed time, call-to-action, and run URL when present.

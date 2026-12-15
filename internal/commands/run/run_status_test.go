@@ -983,3 +983,81 @@ func TestSummaryDisplayer_RedactsSecrets(t *testing.T) {
 	assert.NotContains(t, jsonIO.Output.String(), secretURL)
 	assert.NotContains(t, jsonIO.Output.String(), awsKey)
 }
+
+func TestSummaryDisplayer_RedactedCoversAllTextFields(t *testing.T) {
+	t.Parallel()
+
+	const secret = "AKIAIOSFODNN7EXAMPLE"
+	snippetContext := "resource " + secret
+	summary := &client.RunSummary{
+		Diagnostics: []client.Diagnostic{{
+			Severity: "error",
+			Summary:  secret,
+			Detail:   secret,
+			Address:  `aws_instance.x["` + secret + `"]`,
+			Range:    &client.DiagnosticRange{Filename: secret + ".tf", Start: client.SourceLocation{Line: 3}},
+			Snippet:  &client.DiagnosticSnippet{Context: &snippetContext, Code: secret},
+		}},
+		PolicyEvaluations: []client.PolicyEvalResult{{
+			PolicySetName: "set " + secret,
+			Outcomes: []client.PolicyOutcome{{
+				PolicyName: "policy " + secret,
+				Output: []string{
+					"before",
+					"-----BEGIN PRIVATE KEY-----",
+					"MIIEpem-body",
+					"-----END PRIVATE KEY-----",
+					"after",
+				},
+			}},
+		}},
+		TaskResults: []client.TaskResult{{
+			TaskName: "task " + secret,
+			Message:  "message " + secret,
+			URL:      "https://archivist.terraform.io/v1/object/task-token",
+		}},
+	}
+	original, err := json.Marshal(summary)
+	require.NoError(t, err)
+
+	d := &summaryDisplayer{summary: summary, io: iostreams.Test()}
+	redacted, ok := d.Redacted(redact.New(redact.ModeStrict)).(*summaryDisplayer)
+	require.True(t, ok)
+
+	masked, err := json.Marshal(redacted.Payload())
+	require.NoError(t, err)
+	for _, leaked := range []string{secret, "MIIEpem-body", "task-token"} {
+		assert.NotContains(t, string(masked), leaked)
+	}
+
+	got := redacted.summary
+	assert.Equal(t, "resource "+redact.Placeholder, *got.Diagnostics[0].Snippet.Context)
+	assert.Equal(t, redact.Placeholder+".tf", got.Diagnostics[0].Range.Filename)
+	assert.Equal(t, 3, got.Diagnostics[0].Range.Start.Line)
+	assert.Equal(t, []string{"before", redact.Placeholder, "after"}, got.PolicyEvaluations[0].Outcomes[0].Output)
+	assert.Equal(t, "task "+redact.Placeholder, got.TaskResults[0].TaskName)
+	assert.Equal(t, "message "+redact.Placeholder, got.TaskResults[0].Message)
+	assert.Equal(t, redact.Placeholder, got.TaskResults[0].URL)
+
+	// The source summary, including values behind pointers, must not change.
+	after, err := json.Marshal(summary)
+	require.NoError(t, err)
+	assert.JSONEq(t, string(original), string(after))
+}
+
+func TestStringPayload_WarningDoesNotHideRawLog(t *testing.T) {
+	t.Parallel()
+
+	summary := &client.RunSummary{
+		Diagnostics: []client.Diagnostic{{Severity: "warning", Summary: "deprecated"}},
+		RawLog:      "\x1b[31mfatal: exit 1\x1b[0m",
+	}
+	d := &summaryDisplayer{summary: summary, io: iostreams.Test()}
+
+	for _, f := range []format.Format{format.Pretty, format.Markdown} {
+		got := d.StringPayload(f)
+		assert.Contains(t, got, "deprecated")
+		assert.Contains(t, got, "fatal: exit 1")
+	}
+	assert.NotContains(t, d.StringPayload(format.Markdown), "\x1b")
+}

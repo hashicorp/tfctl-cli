@@ -2,5 +2,5 @@
 # SPDX-License-Identifier: MPL-2.0
 
 kind: BUG FIXES
-body: "Hardened run log fetching and output redaction: `tfctl run status` now masks secrets across messages, raw logs, diagnostics, policy evaluations, and task results; archivist log downloads drop `Authorization` headers and scrub signed URL query parameters (including self-hosted TFE `/_archivist/` and Azure Blob SAS tokens) from debug logs; and Terraform JSON-UI diagnostics parse past arbitrary preamble lengths"
+body: "Hardened run log fetching and output redaction: `tfctl run status` now masks secrets across messages, raw logs, diagnostics, policy evaluations, and task results; archivist log downloads drop `Authorization` headers and scrub signed URLs (including self-hosted TFE `/_archivist/` paths and Azure Blob SAS tokens) from errors, debug logs, and telemetry; logs larger than 32 MiB return an explicit error; and Terraform JSON-UI diagnostics parse past arbitrary preamble lengths"
 time: 2026-12-15T17:41:00.000000+01:00

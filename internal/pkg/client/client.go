@@ -64,7 +64,7 @@ func New(ctx context.Context, address, token string, defaultHeaders http.Header)
 		if resp != nil {
 			status = resp.StatusCode
 			if resp.Request != nil {
-				url = resp.Request.URL.String()
+				url = sanitizeLogURL(resp.Request.URL)
 				method = resp.Request.Method
 			}
 		}
@@ -264,21 +264,22 @@ func (t *loggingTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	return resp, err
 }
 
-// sanitizeLogURL strips query strings that may carry presigned credentials
-// (e.g. X-Amz-Signature, Azure SAS sig, or archivist tokens) before writing debug logs.
+// sanitizeLogURL removes credentials from a URL before it is written to debug
+// logs. Archivist URLs carry a token in the path, so only the scheme and host
+// are kept. For other URLs, a query string that contains presigned credentials
+// (e.g. X-Amz-Signature or Azure SAS sig) is redacted.
 func sanitizeLogURL(u *url.URL) string {
 	if u == nil {
 		return ""
+	}
+	if isArchivistURL(u) {
+		// Not built with url.URL, which would percent-encode the parentheses.
+		return u.Scheme + "://" + u.Host + "/(redacted)"
 	}
 	if u.RawQuery == "" {
 		return u.String()
 	}
 	q := u.RawQuery
-	if strings.Contains(u.Path, "/_archivist/") {
-		copyURL := *u
-		copyURL.RawQuery = "(redacted)"
-		return copyURL.String()
-	}
 	for _, marker := range []string{"Signature=", "X-Amz-Security-Token=", "token=", "sig="} {
 		if strings.Contains(q, marker) {
 			copyURL := *u
@@ -287,4 +288,15 @@ func sanitizeLogURL(u *url.URL) string {
 		}
 	}
 	return u.String()
+}
+
+// isArchivistURL reports whether u addresses an archivist object, either on
+// HCP Terraform or on a self-hosted Terraform Enterprise instance.
+func isArchivistURL(u *url.URL) bool {
+	const archivistHost = "archivist.terraform.io"
+	host := strings.ToLower(u.Hostname())
+	return host == archivistHost ||
+		strings.HasSuffix(host, "."+archivistHost) ||
+		strings.Contains(u.Path, "/_archivist/") ||
+		strings.Contains(u.Path, "/v1/object/")
 }
