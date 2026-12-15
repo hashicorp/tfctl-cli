@@ -391,7 +391,7 @@ func TestRunAPI_Paginate(t *testing.T) {
 	t.Parallel()
 
 	server, recorder := newAPITestServer(map[string]http.HandlerFunc{
-		"GET /api/v2/workspaces": func(w http.ResponseWriter, r *http.Request) {
+		"GET /api/v2/workspaces?page%5Bsize%5D=100": func(w http.ResponseWriter, r *http.Request) {
 			writeJSONAPIResponse(w, http.StatusOK, map[string]any{
 				"data": []any{
 					map[string]any{"id": "ws-1", "type": "workspaces", "attributes": map[string]any{"name": "alpha"}},
@@ -481,34 +481,107 @@ func TestRunAPI_PageSize(t *testing.T) {
 func TestMergePaginatedBody_UpdatesMeta(t *testing.T) {
 	t.Parallel()
 
-	body := []byte(`{
-		"data": [{"id": "ws-2", "type": "workspaces"}],
-		"meta": {"pagination": {"current-page": 2, "page-size": 1, "total-count": 2, "total-pages": 2}},
-		"links": {"next": "https://example.com/next"}
-	}`)
-	combined := []any{
-		map[string]any{"id": "ws-1", "type": "workspaces"},
-		map[string]any{"id": "ws-2", "type": "workspaces"},
-	}
+	t.Run("full pagination updates counts and clears next-page", func(t *testing.T) {
+		t.Parallel()
 
-	merged, err := mergePaginatedBody(body, combined)
-	require.NoError(t, err)
+		body := []byte(`{
+			"data": [{"id": "ws-1", "type": "workspaces"}],
+			"meta": {"pagination": {"current-page": 1, "page-size": 1, "next-page": 2, "prev-page": null, "total-count": 2, "total-pages": 2}},
+			"links": {"next": "https://example.com/next"}
+		}`)
+		combined := []any{
+			map[string]any{"id": "ws-1", "type": "workspaces"},
+			map[string]any{"id": "ws-2", "type": "workspaces"},
+		}
 
-	var result map[string]any
-	require.NoError(t, json.Unmarshal(merged, &result))
+		merged, err := mergePaginatedBody(body, combined, false)
+		require.NoError(t, err)
 
-	data := result["data"].([]any)
-	require.Len(t, data, 2)
+		var result map[string]any
+		require.NoError(t, json.Unmarshal(merged, &result))
 
-	meta := result["meta"].(map[string]any)
-	pagination := meta["pagination"].(map[string]any)
-	require.EqualValues(t, 2, pagination["total-count"])
-	require.EqualValues(t, 2, pagination["page-size"])
-	require.EqualValues(t, 1, pagination["current-page"])
-	require.EqualValues(t, 1, pagination["total-pages"])
+		data := result["data"].([]any)
+		require.Len(t, data, 2)
 
-	links := result["links"].(map[string]any)
-	require.Nil(t, links["next"])
+		meta := result["meta"].(map[string]any)
+		pagination := meta["pagination"].(map[string]any)
+		require.EqualValues(t, 2, pagination["total-count"])
+		require.EqualValues(t, 2, pagination["page-size"])
+		require.EqualValues(t, 1, pagination["current-page"])
+		require.EqualValues(t, 1, pagination["total-pages"])
+		require.Nil(t, pagination["prev-page"])
+		require.Nil(t, pagination["next-page"])
+
+		links := result["links"].(map[string]any)
+		require.Nil(t, links["next"])
+	})
+
+	t.Run("runs-style pagination does not invent total-count or total-pages", func(t *testing.T) {
+		t.Parallel()
+
+		body := []byte(`{
+			"data": [{"id": "run-1", "type": "runs"}],
+			"meta": {"pagination": {"current-page": 1, "page-size": 1, "next-page": 2, "prev-page": null}},
+			"links": {"next": "https://example.com/api/v2/organizations/my-org/runs?page%5Bnumber%5D=2"}
+		}`)
+		combined := []any{
+			map[string]any{"id": "run-1", "type": "runs"},
+			map[string]any{"id": "run-2", "type": "runs"},
+		}
+
+		merged, err := mergePaginatedBody(body, combined, false)
+		require.NoError(t, err)
+
+		var result map[string]any
+		require.NoError(t, json.Unmarshal(merged, &result))
+
+		meta := result["meta"].(map[string]any)
+		pagination := meta["pagination"].(map[string]any)
+		require.EqualValues(t, 2, pagination["page-size"])
+		require.EqualValues(t, 1, pagination["current-page"])
+		require.Nil(t, pagination["prev-page"])
+		require.Nil(t, pagination["next-page"])
+		_, hasTotalCount := pagination["total-count"]
+		_, hasTotalPages := pagination["total-pages"]
+		assert.False(t, hasTotalCount, "must not invent total-count when server omitted it")
+		assert.False(t, hasTotalPages, "must not invent total-pages when server omitted it")
+
+		links := result["links"].(map[string]any)
+		require.Nil(t, links["next"])
+	})
+
+	t.Run("truncated response preserves server total-count and total-pages", func(t *testing.T) {
+		t.Parallel()
+
+		body := []byte(`{
+			"data": [{"id": "ws-1", "type": "workspaces"}, {"id": "ws-2", "type": "workspaces"}],
+			"meta": {"pagination": {"current-page": 1, "page-size": 2, "next-page": 2, "prev-page": null, "total-count": 6, "total-pages": 3}},
+			"links": {"next": "https://example.com/next"}
+		}`)
+		combined := []any{
+			map[string]any{"id": "ws-1", "type": "workspaces"},
+			map[string]any{"id": "ws-2", "type": "workspaces"},
+			map[string]any{"id": "ws-3", "type": "workspaces"},
+		}
+
+		merged, err := mergePaginatedBody(body, combined, true)
+		require.NoError(t, err)
+
+		var result map[string]any
+		require.NoError(t, json.Unmarshal(merged, &result))
+
+		meta := result["meta"].(map[string]any)
+		pagination := meta["pagination"].(map[string]any)
+		require.EqualValues(t, 6, pagination["total-count"], "must preserve server total-count when truncated")
+		require.EqualValues(t, 3, pagination["total-pages"], "must keep total-pages untouched when truncated")
+		require.EqualValues(t, 3, pagination["page-size"])
+		require.EqualValues(t, 1, pagination["current-page"])
+		require.Nil(t, pagination["prev-page"])
+		require.Nil(t, pagination["next-page"])
+
+		links := result["links"].(map[string]any)
+		require.Nil(t, links["next"])
+	})
 }
 
 func TestRunAPI_PaginateLimitAndTruncationWarning(t *testing.T) {
@@ -516,14 +589,14 @@ func TestRunAPI_PaginateLimitAndTruncationWarning(t *testing.T) {
 
 	var serverURL string
 	server, recorder := newAPITestServer(map[string]http.HandlerFunc{
-		"GET /api/v2/workspaces": func(w http.ResponseWriter, _ *http.Request) {
+		"GET /api/v2/workspaces?page%5Bsize%5D=3": func(w http.ResponseWriter, _ *http.Request) {
 			writeJSONAPIResponse(w, http.StatusOK, map[string]any{
 				"data": []any{
 					map[string]any{"id": "ws-1", "type": "workspaces", "attributes": map[string]any{"name": "alpha"}},
 					map[string]any{"id": "ws-2", "type": "workspaces", "attributes": map[string]any{"name": "beta"}},
 				},
 				"links": map[string]any{"next": serverURL + "/api/v2/workspaces?page%5Bnumber%5D=2"},
-				"meta":  map[string]any{"pagination": map[string]any{"total-count": 6}},
+				"meta":  map[string]any{"pagination": map[string]any{"current-page": 1, "page-size": 2, "next-page": 2, "total-count": 6, "total-pages": 3}},
 			})
 		},
 		"GET /api/v2/workspaces?page%5Bnumber%5D=2": func(w http.ResponseWriter, _ *http.Request) {
@@ -533,7 +606,7 @@ func TestRunAPI_PaginateLimitAndTruncationWarning(t *testing.T) {
 					map[string]any{"id": "ws-4", "type": "workspaces", "attributes": map[string]any{"name": "delta"}},
 				},
 				"links": map[string]any{"next": serverURL + "/api/v2/workspaces?page%5Bnumber%5D=3"},
-				"meta":  map[string]any{"pagination": map[string]any{"total-count": 6}},
+				"meta":  map[string]any{"pagination": map[string]any{"current-page": 2, "page-size": 2, "next-page": 3, "total-count": 6, "total-pages": 3}},
 			})
 		},
 	})
@@ -554,7 +627,416 @@ func TestRunAPI_PaginateLimitAndTruncationWarning(t *testing.T) {
 	require.NoError(t, json.Unmarshal(io.Output.Bytes(), &result))
 	data := result["data"].([]any)
 	require.Len(t, data, 3)
-	require.Contains(t, io.Error.String(), "truncated at 3 records")
+	pagination := nestedMap(t, nestedMap(t, result, "meta"), "pagination")
+	assert.EqualValues(t, 6, pagination["total-count"])
+	assert.EqualValues(t, 3, pagination["total-pages"])
+	assert.Nil(t, pagination["next-page"])
+	require.Contains(t, io.Error.String(), "output truncated to the first 3 record(s); increase --limit or narrow the results with filters")
+}
+
+func TestRunAPI_LimitValidation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("negative limit with --all returns error", func(t *testing.T) {
+		t.Parallel()
+
+		server, recorder := newAPITestServer(map[string]http.HandlerFunc{})
+		defer server.Close()
+
+		io := iostreams.Test()
+		err := RunAPI(context.Background(), newTestOpts(t, server.URL, io, func(opts *Opts) {
+			opts.URL = mustResolveTestURL(t, opts.Client.BaseURL.String(), "/workspaces")
+			opts.All = true
+			opts.Limit = -1
+		}))
+		require.EqualError(t, err, "--limit must not be negative")
+		require.Empty(t, recorder.All())
+	})
+
+	t.Run("negative limit without --all returns negative error", func(t *testing.T) {
+		t.Parallel()
+
+		server, recorder := newAPITestServer(map[string]http.HandlerFunc{})
+		defer server.Close()
+
+		io := iostreams.Test()
+		err := RunAPI(context.Background(), newTestOpts(t, server.URL, io, func(opts *Opts) {
+			opts.URL = mustResolveTestURL(t, opts.Client.BaseURL.String(), "/workspaces")
+			opts.Limit = -5
+		}))
+		require.EqualError(t, err, "--limit must not be negative")
+		require.Empty(t, recorder.All())
+	})
+
+	t.Run("positive limit without --all returns error", func(t *testing.T) {
+		t.Parallel()
+
+		server, recorder := newAPITestServer(map[string]http.HandlerFunc{})
+		defer server.Close()
+
+		io := iostreams.Test()
+		err := RunAPI(context.Background(), newTestOpts(t, server.URL, io, func(opts *Opts) {
+			opts.URL = mustResolveTestURL(t, opts.Client.BaseURL.String(), "/workspaces")
+			opts.Limit = 10
+		}))
+		require.EqualError(t, err, "--limit requires --all")
+		require.Empty(t, recorder.All())
+	})
+
+	t.Run("limit 0 with --all uses default cap", func(t *testing.T) {
+		t.Parallel()
+
+		server, recorder := newAPITestServer(map[string]http.HandlerFunc{
+			"GET /api/v2/workspaces?page%5Bsize%5D=100": func(w http.ResponseWriter, _ *http.Request) {
+				writeJSONAPIResponse(w, http.StatusOK, map[string]any{
+					"data":  []any{map[string]any{"id": "ws-1", "type": "workspaces", "attributes": map[string]any{"name": "alpha"}}},
+					"links": map[string]any{"next": nil},
+				})
+			},
+		})
+		defer server.Close()
+
+		io := iostreams.Test()
+		err := RunAPI(context.Background(), newTestOpts(t, server.URL, io, func(opts *Opts) {
+			opts.URL = mustResolveTestURL(t, opts.Client.BaseURL.String(), "/workspaces")
+			opts.All = true
+			opts.Limit = 0
+		}))
+		require.NoError(t, err)
+		require.Len(t, recorder.All(), 1)
+		require.Empty(t, io.Error.String())
+	})
+
+	t.Run("limit -1 fails before DELETE confirmation and dry-run", func(t *testing.T) {
+		t.Parallel()
+
+		server, recorder := newAPITestServer(map[string]http.HandlerFunc{})
+		defer server.Close()
+
+		io := iostreams.Test()
+		err := RunAPI(context.Background(), newTestOpts(t, server.URL, io, func(opts *Opts) {
+			opts.URL = mustResolveTestURL(t, opts.Client.BaseURL.String(), "/workspaces/ws-1")
+			opts.Method = http.MethodDelete
+			opts.DryRun = true
+			opts.All = true
+			opts.Limit = -1
+		}))
+		require.EqualError(t, err, "--limit must not be negative")
+		require.Empty(t, recorder.All())
+		require.Empty(t, io.Error.String(), "must fail before dry-run or delete prompt output")
+	})
+
+	t.Run("limit without --all fails before dry-run on mutation", func(t *testing.T) {
+		t.Parallel()
+
+		server, recorder := newAPITestServer(map[string]http.HandlerFunc{})
+		defer server.Close()
+
+		io := iostreams.Test()
+		err := RunAPI(context.Background(), newTestOpts(t, server.URL, io, func(opts *Opts) {
+			opts.URL = mustResolveTestURL(t, opts.Client.BaseURL.String(), "/projects")
+			opts.Method = http.MethodPost
+			opts.DryRun = true
+			opts.Limit = 5
+		}))
+		require.EqualError(t, err, "--limit requires --all")
+		require.Empty(t, recorder.All())
+		require.Empty(t, io.Error.String())
+	})
+}
+
+func TestRunAPI_PaginateEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	t.Run("exact match total equals limit with no next link does not warn", func(t *testing.T) {
+		t.Parallel()
+
+		var srvURL string
+		server, recorder := newAPITestServer(map[string]http.HandlerFunc{
+			"GET /api/v2/workspaces?page%5Bsize%5D=4": func(w http.ResponseWriter, _ *http.Request) {
+				writeJSONAPIResponse(w, http.StatusOK, map[string]any{
+					"data": []any{
+						map[string]any{"id": "ws-1", "type": "workspaces", "attributes": map[string]any{"name": "alpha"}},
+						map[string]any{"id": "ws-2", "type": "workspaces", "attributes": map[string]any{"name": "beta"}},
+					},
+					"links": map[string]any{"next": srvURL + "/api/v2/workspaces?page%5Bnumber%5D=2"},
+					"meta":  map[string]any{"pagination": map[string]any{"current-page": 1, "page-size": 2, "next-page": 2, "total-count": 4, "total-pages": 2}},
+				})
+			},
+			"GET /api/v2/workspaces?page%5Bnumber%5D=2": func(w http.ResponseWriter, _ *http.Request) {
+				writeJSONAPIResponse(w, http.StatusOK, map[string]any{
+					"data": []any{
+						map[string]any{"id": "ws-3", "type": "workspaces", "attributes": map[string]any{"name": "gamma"}},
+						map[string]any{"id": "ws-4", "type": "workspaces", "attributes": map[string]any{"name": "delta"}},
+					},
+					"links": map[string]any{"next": nil},
+					"meta":  map[string]any{"pagination": map[string]any{"current-page": 2, "page-size": 2, "next-page": nil, "total-count": 4, "total-pages": 2}},
+				})
+			},
+		})
+		defer server.Close()
+		srvURL = server.URL
+
+		io := iostreams.Test()
+		err := RunAPI(context.Background(), newTestOpts(t, server.URL, io, func(opts *Opts) {
+			opts.URL = mustResolveTestURL(t, opts.Client.BaseURL.String(), "/workspaces")
+			opts.All = true
+			opts.Limit = 4
+			opts.Output.SetFormat(format.JSON)
+		}))
+		require.NoError(t, err)
+		require.Len(t, recorder.All(), 2)
+		var result map[string]any
+		require.NoError(t, json.Unmarshal(io.Output.Bytes(), &result))
+		require.Len(t, result["data"].([]any), 4)
+		require.Empty(t, io.Error.String(), "exact match with no next link must not warn")
+	})
+
+	t.Run("limit equals page size with next link warns without fetching next page", func(t *testing.T) {
+		t.Parallel()
+
+		var srvURL string
+		server, recorder := newAPITestServer(map[string]http.HandlerFunc{
+			"GET /api/v2/workspaces?page%5Bsize%5D=2": func(w http.ResponseWriter, _ *http.Request) {
+				writeJSONAPIResponse(w, http.StatusOK, map[string]any{
+					"data": []any{
+						map[string]any{"id": "ws-1", "type": "workspaces", "attributes": map[string]any{"name": "alpha"}},
+						map[string]any{"id": "ws-2", "type": "workspaces", "attributes": map[string]any{"name": "beta"}},
+					},
+					"links": map[string]any{"next": srvURL + "/api/v2/workspaces?page%5Bnumber%5D=2"},
+					"meta":  map[string]any{"pagination": map[string]any{"current-page": 1, "page-size": 2, "next-page": 2, "total-count": 5, "total-pages": 3}},
+				})
+			},
+		})
+		defer server.Close()
+		srvURL = server.URL
+
+		io := iostreams.Test()
+		err := RunAPI(context.Background(), newTestOpts(t, server.URL, io, func(opts *Opts) {
+			opts.URL = mustResolveTestURL(t, opts.Client.BaseURL.String(), "/workspaces")
+			opts.All = true
+			opts.Limit = 2
+			opts.Output.SetFormat(format.JSON)
+		}))
+		require.NoError(t, err)
+		require.Len(t, recorder.All(), 1)
+		var result map[string]any
+		require.NoError(t, json.Unmarshal(io.Output.Bytes(), &result))
+		require.Len(t, result["data"].([]any), 2)
+		pagination := nestedMap(t, nestedMap(t, result, "meta"), "pagination")
+		assert.EqualValues(t, 5, pagination["total-count"])
+		assert.Nil(t, pagination["next-page"])
+		require.Contains(t, io.Error.String(), "output truncated to the first 2 record(s); increase --limit or narrow the results with filters")
+	})
+
+	t.Run("first page larger than limit truncates and warns", func(t *testing.T) {
+		t.Parallel()
+
+		server, recorder := newAPITestServer(map[string]http.HandlerFunc{
+			"GET /api/v2/workspaces?page%5Bsize%5D=2": func(w http.ResponseWriter, _ *http.Request) {
+				writeJSONAPIResponse(w, http.StatusOK, map[string]any{
+					"data": []any{
+						map[string]any{"id": "ws-1", "type": "workspaces", "attributes": map[string]any{"name": "alpha"}},
+						map[string]any{"id": "ws-2", "type": "workspaces", "attributes": map[string]any{"name": "beta"}},
+						map[string]any{"id": "ws-3", "type": "workspaces", "attributes": map[string]any{"name": "gamma"}},
+					},
+					"links": map[string]any{"next": nil},
+					"meta":  map[string]any{"pagination": map[string]any{"current-page": 1, "page-size": 3, "next-page": nil, "total-count": 3, "total-pages": 1}},
+				})
+			},
+		})
+		defer server.Close()
+
+		io := iostreams.Test()
+		err := RunAPI(context.Background(), newTestOpts(t, server.URL, io, func(opts *Opts) {
+			opts.URL = mustResolveTestURL(t, opts.Client.BaseURL.String(), "/workspaces")
+			opts.All = true
+			opts.Limit = 2
+			opts.Output.SetFormat(format.JSON)
+		}))
+		require.NoError(t, err)
+		require.Len(t, recorder.All(), 1)
+		var result map[string]any
+		require.NoError(t, json.Unmarshal(io.Output.Bytes(), &result))
+		require.Len(t, result["data"].([]any), 2)
+		pagination := nestedMap(t, nestedMap(t, result, "meta"), "pagination")
+		assert.EqualValues(t, 3, pagination["total-count"])
+		require.Contains(t, io.Error.String(), "output truncated to the first 2 record(s); increase --limit or narrow the results with filters")
+	})
+
+	t.Run("honors --page-size with --all without warning", func(t *testing.T) {
+		t.Parallel()
+
+		server, recorder := newAPITestServer(map[string]http.HandlerFunc{
+			"GET /api/v2/workspaces?page%5Bsize%5D=25": func(w http.ResponseWriter, _ *http.Request) {
+				writeJSONAPIResponse(w, http.StatusOK, map[string]any{
+					"data":  []any{map[string]any{"id": "ws-1", "type": "workspaces", "attributes": map[string]any{"name": "alpha"}}},
+					"links": map[string]any{"next": nil},
+				})
+			},
+		})
+		defer server.Close()
+
+		io := iostreams.Test()
+		err := RunAPI(context.Background(), newTestOpts(t, server.URL, io, func(opts *Opts) {
+			opts.URL = mustResolveTestURL(t, opts.Client.BaseURL.String(), "/workspaces")
+			opts.All = true
+			opts.PageSize = 25
+		}))
+		require.NoError(t, err)
+		require.Len(t, recorder.All(), 1)
+		assert.Equal(t, "25", recorder.Last().Query.Get("page[size]"))
+		require.Empty(t, io.Error.String())
+	})
+
+	t.Run("preserves -f page[size] with --all", func(t *testing.T) {
+		t.Parallel()
+
+		server, recorder := newAPITestServer(map[string]http.HandlerFunc{
+			"GET /api/v2/workspaces?page%5Bsize%5D=50": func(w http.ResponseWriter, _ *http.Request) {
+				writeJSONAPIResponse(w, http.StatusOK, map[string]any{
+					"data":  []any{map[string]any{"id": "ws-1", "type": "workspaces", "attributes": map[string]any{"name": "alpha"}}},
+					"links": map[string]any{"next": nil},
+				})
+			},
+		})
+		defer server.Close()
+
+		io := iostreams.Test()
+		err := RunAPI(context.Background(), newTestOpts(t, server.URL, io, func(opts *Opts) {
+			opts.URL = mustResolveTestURL(t, opts.Client.BaseURL.String(), "/workspaces")
+			opts.All = true
+			opts.Query = map[string]string{"page[size]": "50"}
+		}))
+		require.NoError(t, err)
+		require.Len(t, recorder.All(), 1)
+		assert.Equal(t, "50", recorder.Last().Query.Get("page[size]"))
+		require.Empty(t, io.Error.String())
+	})
+
+	t.Run("caps default page[size] at 100 when --limit exceeds 100", func(t *testing.T) {
+		t.Parallel()
+
+		server, recorder := newAPITestServer(map[string]http.HandlerFunc{
+			"GET /api/v2/workspaces?page%5Bsize%5D=100": func(w http.ResponseWriter, _ *http.Request) {
+				writeJSONAPIResponse(w, http.StatusOK, map[string]any{
+					"data":  []any{map[string]any{"id": "ws-1", "type": "workspaces", "attributes": map[string]any{"name": "alpha"}}},
+					"links": map[string]any{"next": nil},
+				})
+			},
+		})
+		defer server.Close()
+
+		io := iostreams.Test()
+		err := RunAPI(context.Background(), newTestOpts(t, server.URL, io, func(opts *Opts) {
+			opts.URL = mustResolveTestURL(t, opts.Client.BaseURL.String(), "/workspaces")
+			opts.All = true
+			opts.Limit = 250
+		}))
+		require.NoError(t, err)
+		require.Len(t, recorder.All(), 1)
+		assert.Equal(t, "100", recorder.Last().Query.Get("page[size]"))
+		require.Empty(t, io.Error.String())
+	})
+
+	t.Run("strips -f page[number] and warns when --all is set", func(t *testing.T) {
+		t.Parallel()
+
+		server, recorder := newAPITestServer(map[string]http.HandlerFunc{
+			"GET /api/v2/workspaces?page%5Bsize%5D=100": func(w http.ResponseWriter, _ *http.Request) {
+				writeJSONAPIResponse(w, http.StatusOK, map[string]any{
+					"data":  []any{map[string]any{"id": "ws-1", "type": "workspaces", "attributes": map[string]any{"name": "alpha"}}},
+					"links": map[string]any{"next": nil},
+				})
+			},
+		})
+		defer server.Close()
+
+		io := iostreams.Test()
+		err := RunAPI(context.Background(), newTestOpts(t, server.URL, io, func(opts *Opts) {
+			opts.URL = mustResolveTestURL(t, opts.Client.BaseURL.String(), "/workspaces")
+			opts.All = true
+			opts.Query = map[string]string{"page[number]": "2"}
+		}))
+		require.NoError(t, err)
+		require.Len(t, recorder.All(), 1)
+		assert.False(t, recorder.Last().Query.Has("page[number]"))
+		assert.Contains(t, io.Error.String(), "ignoring --page-number because --all is set")
+	})
+
+	t.Run("strips inline URL page[number] and warns when --all is set", func(t *testing.T) {
+		t.Parallel()
+
+		server, recorder := newAPITestServer(map[string]http.HandlerFunc{
+			"GET /api/v2/workspaces?page%5Bsize%5D=100": func(w http.ResponseWriter, _ *http.Request) {
+				writeJSONAPIResponse(w, http.StatusOK, map[string]any{
+					"data":  []any{map[string]any{"id": "ws-1", "type": "workspaces", "attributes": map[string]any{"name": "alpha"}}},
+					"links": map[string]any{"next": nil},
+				})
+			},
+		})
+		defer server.Close()
+
+		io := iostreams.Test()
+		err := RunAPI(context.Background(), newTestOpts(t, server.URL, io, func(opts *Opts) {
+			opts.URL = mustResolveTestURL(t, opts.Client.BaseURL.String(), "/workspaces?page[number]=3")
+			opts.All = true
+		}))
+		require.NoError(t, err)
+		require.Len(t, recorder.All(), 1)
+		assert.False(t, recorder.Last().Query.Has("page[number]"))
+		assert.Contains(t, io.Error.String(), "ignoring --page-number because --all is set")
+	})
+
+	t.Run("runs-style pagination clears next-page without inventing total-count or total-pages", func(t *testing.T) {
+		t.Parallel()
+
+		var srvURL string
+		server, recorder := newAPITestServer(map[string]http.HandlerFunc{
+			"GET /api/v2/organizations/my-org/runs?page%5Bsize%5D=100": func(w http.ResponseWriter, _ *http.Request) {
+				writeJSONAPIResponse(w, http.StatusOK, map[string]any{
+					"data": []any{
+						map[string]any{"id": "run-1", "type": "runs", "attributes": map[string]any{"status": "planned"}},
+					},
+					"links": map[string]any{"next": srvURL + "/api/v2/organizations/my-org/runs?page%5Bnumber%5D=2"},
+					"meta":  map[string]any{"pagination": map[string]any{"current-page": 1, "page-size": 1, "prev-page": nil, "next-page": 2}},
+				})
+			},
+			"GET /api/v2/organizations/my-org/runs?page%5Bnumber%5D=2": func(w http.ResponseWriter, _ *http.Request) {
+				writeJSONAPIResponse(w, http.StatusOK, map[string]any{
+					"data": []any{
+						map[string]any{"id": "run-2", "type": "runs", "attributes": map[string]any{"status": "applied"}},
+					},
+					"links": map[string]any{"next": nil},
+					"meta":  map[string]any{"pagination": map[string]any{"current-page": 2, "page-size": 1, "prev-page": 1, "next-page": nil}},
+				})
+			},
+		})
+		defer server.Close()
+		srvURL = server.URL
+
+		io := iostreams.Test()
+		err := RunAPI(context.Background(), newTestOpts(t, server.URL, io, func(opts *Opts) {
+			opts.URL = mustResolveTestURL(t, opts.Client.BaseURL.String(), "/organizations/my-org/runs")
+			opts.All = true
+			opts.Output.SetFormat(format.JSON)
+		}))
+		require.NoError(t, err)
+		require.Len(t, recorder.All(), 2)
+		require.Empty(t, io.Error.String())
+
+		var result map[string]any
+		require.NoError(t, json.Unmarshal(io.Output.Bytes(), &result))
+		require.Len(t, result["data"].([]any), 2)
+		pagination := nestedMap(t, nestedMap(t, result, "meta"), "pagination")
+		assert.Nil(t, pagination["next-page"])
+		assert.Nil(t, pagination["prev-page"])
+		assert.EqualValues(t, 2, pagination["page-size"])
+		_, hasTotalCount := pagination["total-count"]
+		_, hasTotalPages := pagination["total-pages"]
+		assert.False(t, hasTotalCount)
+		assert.False(t, hasTotalPages)
+	})
 }
 
 func TestRunAPI_QuietSuppressesOutputForPOST(t *testing.T) {
@@ -887,7 +1369,7 @@ func TestRunAPI_PaginateReturnsErrorResponseFromLaterPage(t *testing.T) {
 	t.Parallel()
 
 	server, _ := newAPITestServer(map[string]http.HandlerFunc{
-		"GET /api/v2/workspaces": func(w http.ResponseWriter, r *http.Request) {
+		"GET /api/v2/workspaces?page%5Bsize%5D=100": func(w http.ResponseWriter, r *http.Request) {
 			writeJSONAPIResponse(w, http.StatusOK, map[string]any{
 				"data":  []any{map[string]any{"id": "ws-1", "type": "workspaces", "attributes": map[string]any{"name": "alpha"}}},
 				"links": map[string]any{"next": serverURL(r) + "/api/v2/workspaces?page[number]=2"},

@@ -52,6 +52,8 @@ func NewCmdGet(inv *cmd.Invocation) *cmd.Command {
 		When given a resource type name (e.g. {{ template "mdCodeOrBold" "workspaces" }}), the command lists all resources of that type.
 		When given an ID (e.g. {{ template "mdCodeOrBold" "ws-abc123" }}), it fetches the single resource.
 		A two-argument form allows specifying both type and ID: {{ template "mdCodeOrBold" "get workspace ws-abc123" }}.
+
+		Listing {{ template "mdCodeOrBold" "runs" }} returns runs from the last year by default. Pass {{ template "mdCodeOrBold" "-f 'filter[timeframe]=...'" }} to query a different timeframe.
 		`, version.Name),
 		Args: cmd.PositionalArguments{
 			Autocomplete: complete.PredictSet(resource.CompletionNames()...),
@@ -84,7 +86,7 @@ func NewCmdGet(inv *cmd.Invocation) *cmd.Command {
 				{
 					Name:         "limit",
 					DisplayValue: "COUNT",
-					Description:  fmt.Sprintf("Maximum number of records to return when --all is set (defaults to %d)", api.MaxPaginateRecords),
+					Description:  fmt.Sprintf("Maximum number of records to return (requires --all; defaults to %d)", api.MaxPaginateRecords),
 					Value:        flagvalue.Simple(0, &opts.Limit),
 					Autocomplete: complete.PredictAnything,
 				},
@@ -131,7 +133,7 @@ func NewCmdGet(inv *cmd.Invocation) *cmd.Command {
 				Command:  heredoc.New(inv.IO, heredoc.WithNoWrap(), heredoc.WithPreserveNewlines()).Mustf(`$ %s get workspaces --all`, version.Name),
 			},
 			{
-				Preamble: "List non-final runs across the active organization",
+				Preamble: "List non-final runs across the active organization (defaults to the last year unless filter[timeframe] is passed)",
 				Command:  heredoc.New(inv.IO, heredoc.WithNoWrap(), heredoc.WithPreserveNewlines()).Mustf(`$ %s get runs -f 'filter[status_group]=non_final'`, version.Name),
 			},
 		},

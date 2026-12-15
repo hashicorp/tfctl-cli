@@ -21,7 +21,7 @@ func TestRunAPI_PaginateSinglePage(t *testing.T) {
 	t.Parallel()
 
 	server, recorder := newAPITestServer(map[string]http.HandlerFunc{
-		"GET /api/v2/workspaces": func(w http.ResponseWriter, _ *http.Request) {
+		"GET /api/v2/workspaces?page%5Bsize%5D=100": func(w http.ResponseWriter, _ *http.Request) {
 			writeJSONAPIResponse(w, http.StatusOK, map[string]any{
 				"data": []any{
 					map[string]any{"id": "ws-1", "type": "workspaces", "attributes": map[string]any{"name": "alpha"}},

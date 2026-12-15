@@ -141,7 +141,53 @@ func TestRunGet(t *testing.T) {
 		assert.Contains(t, io.Output.String(), "run-1")
 		assert.Contains(t, io.Output.String(), "run-2")
 		assert.NotContains(t, io.Output.String(), "run-3")
-		assert.Contains(t, io.Error.String(), "truncated at 2 records")
+		assert.Contains(t, io.Error.String(), "output truncated to the first 2 record(s); increase --limit or narrow the results with filters")
+	})
+
+	t.Run("list with --limit without --all errors", func(t *testing.T) {
+		t.Parallel()
+		io := iostreams.Test()
+		inv := cmdtest.NewInvocation(t, io, cmdtest.NewServer(t, cmdtest.RouteMap{}))
+
+		c := NewCmdGet(inv)
+		root := &cmd.Command{Name: "tfctl"}
+		cmd.ConfigureRootCommand(inv, root)
+		root.AddChild(c)
+
+		exitCode := c.Run([]string{"runs", "-o", "my-org", "--limit", "5"}, inv)
+		assert.NotEqual(t, 0, exitCode)
+		assert.Contains(t, io.Error.String(), "--limit requires --all")
+	})
+
+	t.Run("list runs with repeated -f and comma-separated values", func(t *testing.T) {
+		t.Parallel()
+		io := iostreams.Test()
+		var gotStatus, gotTimeframe string
+		inv := cmdtest.NewInvocation(t, io, cmdtest.NewServer(t, cmdtest.RouteMap{
+			"GET /api/v2/organizations/my-org/runs": func(w http.ResponseWriter, r *http.Request) {
+				gotStatus = r.URL.Query().Get("filter[status]")
+				gotTimeframe = r.URL.Query().Get("filter[timeframe]")
+				cmdtest.WriteJSONAPI(w, map[string]any{
+					"data": []any{
+						map[string]any{
+							"id":         "run-1",
+							"type":       "runs",
+							"attributes": map[string]any{"status": "planned"},
+						},
+					},
+				})
+			},
+		}))
+
+		c := NewCmdGet(inv)
+		root := &cmd.Command{Name: "tfctl"}
+		cmd.ConfigureRootCommand(inv, root)
+		root.AddChild(c)
+
+		exitCode := c.Run([]string{"runs", "-o", "my-org", "-f", "filter[status]=planned,applying", "-f", "filter[timeframe]=last_week"}, inv)
+		require.Equal(t, 0, exitCode, "stderr: %s", io.Error.String())
+		assert.Equal(t, "planned,applying", gotStatus)
+		assert.Equal(t, "last_week", gotTimeframe)
 	})
 
 	t.Run("unknown resource type", func(t *testing.T) {

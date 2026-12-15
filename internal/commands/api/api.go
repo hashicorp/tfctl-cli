@@ -37,9 +37,13 @@ import (
 )
 
 const (
-	// MaxPaginateRecords is the maximum number of records that will be returned
-	// when using the --paginate argument, regardless of how many records are available.
+	// MaxPaginateRecords is the default maximum number of records returned
+	// when --all is set and --limit is not specified (or is 0).
 	MaxPaginateRecords = 2000
+
+	// defaultPaginatePageSize is the maximum page size requested by default
+	// when --all is set and no explicit page size is provided.
+	defaultPaginatePageSize = 100
 )
 
 // Opts stores the options parsed from flags for the API command.
@@ -162,14 +166,14 @@ func NewCmdAPI(inv *cmd.Invocation) *cmd.Command {
 				{
 					Name:         "limit",
 					DisplayValue: "COUNT",
-					Description:  fmt.Sprintf("Maximum number of records to return when --all is set (defaults to %d).", MaxPaginateRecords),
+					Description:  fmt.Sprintf("Maximum number of records to return (requires --all; defaults to %d).", MaxPaginateRecords),
 					Value:        flagvalue.Simple(0, &opts.Limit),
 					Autocomplete: complete.PredictAnything,
 				},
 				{
 					Name:        "page-size",
 					Shorthand:   "s",
-					Description: "Limit the number of records to return. Default varies by resource. Ignored if --all is set.",
+					Description: "Number of records to return per page. Default varies by resource; with --all, defaults to 100 (or --limit if smaller).",
 					Value:       flagvalue.Simple(0, &opts.PageSize), // page size is determined by the server, so we don't set it by default
 				},
 				{
@@ -433,27 +437,38 @@ Or run the delete yourself in an interactive terminal:
 func RunAPI(ctx context.Context, opts *Opts) error {
 	logger := logging.FromContext(ctx)
 
+	if opts.Limit < 0 {
+		return errors.New("--limit must not be negative")
+	}
+	if opts.Limit > 0 && !opts.All {
+		return errors.New("--limit requires --all")
+	}
+
 	// Handle -f query fields
 	query := opts.URL.Query()
 	for key, value := range opts.Query {
 		query.Set(key, value)
 	}
 
-	// Handle pagination parameters unless --all is set.
-	if opts.PageNumber > 1 {
-		if opts.All {
+	// Handle pagination parameters.
+	if opts.All {
+		if opts.PageNumber > 1 || query.Has("page[number]") {
+			query.Del("page[number]")
 			fmt.Fprintf(opts.IO.Err(), "%s ignoring --page-number because --all is set\n", opts.IO.ColorScheme().WarningLabel())
-		} else {
-			query.Set("page[number]", fmt.Sprintf("%d", opts.PageNumber))
 		}
+	} else if opts.PageNumber > 1 {
+		query.Set("page[number]", strconv.Itoa(opts.PageNumber))
+	}
+
+	limit := opts.Limit
+	if limit == 0 {
+		limit = MaxPaginateRecords
 	}
 
 	if opts.PageSize > 0 {
-		if opts.All {
-			fmt.Fprintf(opts.IO.Err(), "%s ignoring --page-size because --all is set\n", opts.IO.ColorScheme().WarningLabel())
-		} else {
-			query.Set("page[size]", fmt.Sprintf("%d", opts.PageSize))
-		}
+		query.Set("page[size]", strconv.Itoa(opts.PageSize))
+	} else if opts.All && !query.Has("page[size]") {
+		query.Set("page[size]", strconv.Itoa(min(limit, defaultPaginatePageSize)))
 	}
 
 	opts.URL.RawQuery = query.Encode()
@@ -568,10 +583,6 @@ func RunAPI(ctx context.Context, opts *Opts) error {
 		return nil
 	}
 
-	if opts.Limit < 0 {
-		return fmt.Errorf("--limit must be a positive integer")
-	}
-
 	// Make the request
 	response, err := opts.Client.Do(ctx, &client.Request{
 		Method:  method,
@@ -590,10 +601,6 @@ func RunAPI(ctx context.Context, opts *Opts) error {
 	}
 
 	if opts.All && response.StatusCode >= 200 && response.StatusCode < 300 {
-		limit := opts.Limit
-		if limit == 0 {
-			limit = MaxPaginateRecords
-		}
 		var truncated bool
 		response, truncated, err = paginateResponse(ctx, opts.Client, response, requestHeaders, limit)
 		if err != nil {
@@ -601,7 +608,7 @@ func RunAPI(ctx context.Context, opts *Opts) error {
 		}
 		defer response.Body.Close()
 		if truncated {
-			fmt.Fprintf(opts.IO.Err(), "%s output truncated at %d records; use --limit to raise the limit or narrow with filters\n",
+			fmt.Fprintf(opts.IO.Err(), "%s output truncated to the first %d record(s); increase --limit or narrow the results with filters\n",
 				opts.IO.ColorScheme().WarningLabel(), limit)
 		}
 	}
@@ -825,7 +832,7 @@ func paginateResponse(ctx context.Context, apiClient *client.Client, initial *ht
 		truncated = true
 	}
 
-	merged, err := mergePaginatedBody(initialBody, combined)
+	merged, err := mergePaginatedBody(initialBody, combined, truncated)
 	if err != nil {
 		return nil, false, err
 	}
@@ -857,7 +864,7 @@ func parsePaginationPayload(body []byte) ([]any, *url.URL, error) {
 	return data, nextURL, nil
 }
 
-func mergePaginatedBody(body []byte, combined []any) ([]byte, error) {
+func mergePaginatedBody(body []byte, combined []any, truncated bool) ([]byte, error) {
 	var payload map[string]any
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, err
@@ -865,11 +872,18 @@ func mergePaginatedBody(body []byte, combined []any) ([]byte, error) {
 	payload["data"] = combined
 	if meta, ok := payload["meta"].(map[string]any); ok {
 		if pagination, ok := meta["pagination"].(map[string]any); ok {
-			pagination["total-count"] = len(combined)
 			pagination["page-size"] = len(combined)
 			pagination["current-page"] = 1
-			pagination["total-pages"] = 1
 			pagination["prev-page"] = nil
+			pagination["next-page"] = nil
+			if !truncated {
+				if _, ok := pagination["total-count"]; ok {
+					pagination["total-count"] = len(combined)
+				}
+				if _, ok := pagination["total-pages"]; ok {
+					pagination["total-pages"] = 1
+				}
+			}
 		}
 	}
 	if links, ok := payload["links"].(map[string]any); ok {
