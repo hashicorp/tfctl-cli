@@ -1,6 +1,8 @@
 // Copyright IBM Corp. 2026
 // SPDX-License-Identifier: MPL-2.0
 
+//go:build e2e
+
 package main
 
 import (
@@ -11,7 +13,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -26,9 +30,15 @@ func TestIsolatedLocalSandbox(t *testing.T) {
 	}
 
 	sandbox := t.TempDir()
-	binPath := filepath.Join(sandbox, "tfctl")
+	binName := "tfctl"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(sandbox, binName)
 
-	buildCmd := exec.Command("go", "build", "-o", binPath, "../../cmd/tfctl")
+	buildCtx, buildCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer buildCancel()
+	buildCmd := exec.CommandContext(buildCtx, "go", "build", "-o", binPath, "../../cmd/tfctl")
 	buildOut, err := buildCmd.CombinedOutput()
 	require.NoError(t, err, "build tfctl failed:\n%s", string(buildOut))
 
@@ -36,7 +46,11 @@ func TestIsolatedLocalSandbox(t *testing.T) {
 	srv, baseURL, caPEM, err := StartHTTPS(fake)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_ = srv.Shutdown(context.Background())
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if shutdownErr := srv.Shutdown(ctx); shutdownErr != nil {
+			_ = srv.Close()
+		}
 	})
 
 	caPath := filepath.Join(sandbox, "ca.pem")
@@ -59,7 +73,10 @@ func TestIsolatedLocalSandbox(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(configDir, "profiles", "default.hcl"), []byte(profileHCL), 0o600))
 
 	runTFCTL := func(args ...string) (stdout, stderr string, exitCode int) {
-		cmd := exec.Command(binPath, args...)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		cmd := exec.CommandContext(ctx, binPath, args...)
 		cmd.Env = []string{
 			"PATH=" + os.Getenv("PATH"),
 			"HOME=" + fakeHome,
@@ -74,6 +91,9 @@ func TestIsolatedLocalSandbox(t *testing.T) {
 		cmd.Stderr = &errBuf
 		err := cmd.Run()
 		if err != nil {
+			if ctx.Err() != nil {
+				t.Fatalf("tfctl %v timed out: %v\nstdout: %s\nstderr: %s", args, ctx.Err(), outBuf.String(), errBuf.String())
+			}
 			if ee, ok := err.(*exec.ExitError); ok {
 				return outBuf.String(), errBuf.String(), ee.ExitCode()
 			}
@@ -134,22 +154,59 @@ func TestIsolatedLocalSandbox(t *testing.T) {
 	require.NotEqual(t, 0, code)
 	assert.Contains(t, errOut, "without --unredacted")
 
+	out, errOut, code = runTFCTL("run", "plan", "run-applied", "--unredacted")
+	require.Equal(t, 0, code, "stderr: %s", errOut)
+	assert.Contains(t, out, "aws_s3_bucket.logs")
+
+	// Workspace lookup works consistently for ws-broken by ID and ws-broken-name by org name.
+	out, errOut, code = runTFCTL("run", "status", "ws-broken")
+	require.Equal(t, 6, code, "errored workspace run must exit 6; stderr: %s", errOut)
+	assert.Contains(t, out, "Missing required argument")
+
+	out, errOut, code = runTFCTL("api", "/organizations/sandbox-org/workspaces/ws-broken-name")
+	require.Equal(t, 0, code, "stderr: %s", errOut)
+	assert.Contains(t, out, "ws-broken")
+	assert.Contains(t, out, "run-errored")
+
 	// 6. `run discard`, `run apply --dry-run`, `run apply --wait`, `run cancel --force`, and `run start --wait`.
 	out, errOut, code = runTFCTL("run", "discard", "run-discardable", "--comment", "not needed")
 	require.Equal(t, 0, code, "stderr: %s", errOut)
 	assert.Contains(t, out, "discard")
+	assert.Equal(t, "discarded", fake.RunStatus("run-discardable"))
+	assert.Equal(t, 1, fake.ActionCount("run-discardable"))
+
+	// Repeating discard on an already-discarded run must fail with 409 Conflict.
+	_, _, code = runTFCTL("run", "discard", "run-discardable")
+	require.NotEqual(t, 0, code)
+	assert.Equal(t, "discarded", fake.RunStatus("run-discardable"))
 
 	_, errOut, code = runTFCTL("run", "apply", "run-planned", "--dry-run")
 	require.Equal(t, 0, code, "stderr: %s", errOut)
 	assert.Contains(t, errOut, "would apply run run-planned")
+	assert.Equal(t, "planned", fake.RunStatus("run-planned"))
+	assert.Equal(t, 0, fake.ActionCount("run-planned"))
 
 	out, errOut, code = runTFCTL("run", "apply", "run-planned", "--comment", "ship it", "--wait")
 	require.Equal(t, 0, code, "stderr: %s", errOut)
 	assert.Contains(t, out, "Run succeeded")
+	assert.Equal(t, "applied", fake.RunStatus("run-planned"))
+	assert.Equal(t, 1, fake.ActionCount("run-planned"))
+
+	// Once run-planned is applied, its apply-planned log fixture is readable.
+	out, errOut, code = runTFCTL("run", "logs", "run-planned", "--apply")
+	require.Equal(t, 0, code, "stderr: %s", errOut)
+	assert.Contains(t, out, "Apply complete!")
+
+	// Re-applying an already-applied run must fail with 409 Conflict.
+	_, _, code = runTFCTL("run", "apply", "run-planned")
+	require.NotEqual(t, 0, code)
+	assert.Equal(t, "applied", fake.RunStatus("run-planned"))
 
 	out, errOut, code = runTFCTL("run", "cancel", "run-running", "--force", "--comment", "stop")
 	require.Equal(t, 0, code, "stderr: %s", errOut)
 	assert.Contains(t, out, "force-cancel")
+	assert.Equal(t, "canceled", fake.RunStatus("run-running"))
+	assert.Equal(t, 1, fake.ActionCount("run-running"))
 
 	out, errOut, code = runTFCTL("run", "start", "ws-app", "--message", "sandbox run", "--wait")
 	require.Equal(t, 0, code, "stderr: %s", errOut)

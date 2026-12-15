@@ -15,12 +15,14 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,14 +51,16 @@ type fakeRun struct {
 
 // FakeTFE is a thread-safe, stateful HTTPS mock of the HCP Terraform / TFE v2 API.
 type FakeTFE struct {
-	mu       sync.Mutex
-	token    string
-	org      string
-	baseURL  string
-	runs     map[string]*fakeRun
-	runOrder []string
-	logs     map[string]string
-	nextSeq  int
+	mu               sync.Mutex
+	token            string
+	org              string
+	baseURL          string
+	archivistBaseURL string
+	runs             map[string]*fakeRun
+	runOrder         []string
+	logs             map[string]string
+	actionCounts     map[string]int
+	nextSeq          int
 }
 
 // NewFakeTFE creates a seeded stateful fake TFE handler.
@@ -69,13 +73,49 @@ func NewFakeTFE(token, org string) *FakeTFE {
 	}
 
 	f := &FakeTFE{
-		token: token,
-		org:   org,
-		runs:  map[string]*fakeRun{},
-		logs:  map[string]string{},
+		token:        token,
+		org:          org,
+		runs:         map[string]*fakeRun{},
+		logs:         map[string]string{},
+		actionCounts: map[string]int{},
 	}
 	f.seed()
 	return f
+}
+
+// RunStatus returns the current status of the given run ID, or empty string if unknown.
+func (f *FakeTFE) RunStatus(id string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	run, ok := f.runs[id]
+	if !ok {
+		return ""
+	}
+	return run.Status
+}
+
+// ActionCount returns the number of accepted lifecycle actions performed on the given run ID.
+func (f *FakeTFE) ActionCount(id string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.actionCounts[id]
+}
+
+func (f *FakeTFE) archivistBase() string {
+	if f.archivistBaseURL != "" {
+		return f.archivistBaseURL
+	}
+	if u, err := url.Parse(f.baseURL); err == nil && u.Host != "" {
+		scheme := u.Scheme
+		if scheme == "" {
+			scheme = "https"
+		}
+		if port := u.Port(); port != "" {
+			return scheme + "://localhost:" + port
+		}
+		return scheme + "://localhost"
+	}
+	return "https://localhost"
 }
 
 func (f *FakeTFE) seed() {
@@ -170,6 +210,10 @@ func (f *FakeTFE) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.handleArchivistLog(w, r)
 		return
 	}
+	if strings.HasPrefix(r.URL.Path, "/archivist/plans/") {
+		f.handleArchivistPlan(w, r)
+		return
+	}
 
 	if r.Header.Get("Authorization") != "Bearer "+f.token {
 		w.Header().Set("Content-Type", "application/vnd.api+json")
@@ -188,6 +232,8 @@ func (f *FakeTFE) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.handleListWorkspaces(w)
 	case r.Method == http.MethodGet && path == "/api/v2/organizations/"+f.org+"/workspaces/ws-app-name":
 		f.handleGetWorkspace(w, "ws-app", "ws-app-name", "run-planned")
+	case r.Method == http.MethodGet && path == "/api/v2/organizations/"+f.org+"/workspaces/ws-broken-name":
+		f.handleGetWorkspace(w, "ws-broken", "ws-broken-name", "run-errored")
 	case r.Method == http.MethodGet && path == "/api/v2/workspaces/ws-app":
 		f.handleGetWorkspace(w, "ws-app", "ws-app-name", "run-planned")
 	case r.Method == http.MethodGet && path == "/api/v2/workspaces/ws-broken":
@@ -224,6 +270,35 @@ func (f *FakeTFE) handleArchivistLog(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = io.WriteString(w, content)
+}
+
+func (f *FakeTFE) handleArchivistPlan(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") != "" {
+		http.Error(w, "unexpected Authorization header on archivist request", http.StatusBadRequest)
+		return
+	}
+	rest := strings.TrimPrefix(r.URL.Path, "/archivist/plans/")
+	parts := strings.Split(rest, "/")
+	if len(parts) != 2 || r.Method != http.MethodGet ||
+		(parts[1] != "json-output-redacted" && parts[1] != "json-output") {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"format_version":    "1.2",
+		"terraform_version": "1.10.0",
+		"resource_changes": []any{
+			map[string]any{
+				"address": "aws_s3_bucket.logs",
+				"type":    "aws_s3_bucket",
+				"change":  map[string]any{"actions": []any{"create"}},
+			},
+		},
+		"variables": map[string]any{
+			"db_password": map[string]any{"value": "sandbox-secret-value"},
+		},
+	})
 }
 
 func (f *FakeTFE) handleAccountDetails(w http.ResponseWriter) {
@@ -343,7 +418,16 @@ func (f *FakeTFE) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 			} `json:"relationships"`
 		} `json:"data"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSONAPI(w, http.StatusBadRequest, map[string]any{
+			"errors": []any{map[string]any{
+				"status": "400",
+				"title":  "invalid request body",
+				"detail": err.Error(),
+			}},
+		})
+		return
+	}
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -393,6 +477,15 @@ func (f *FakeTFE) handleRunRoutes(w http.ResponseWriter, r *http.Request) {
 			if run.PollCount >= 2 {
 				run.Status = "applied"
 				run.Confirmable = false
+				if run.ApplyID != "" {
+					run.ApplyStatus = "finished"
+					if _, exists := f.logs[run.ApplyID]; !exists {
+						f.logs[run.ApplyID] = "\x02Terraform v1.10.0\n" +
+							`{"@level":"info","@message":"aws_s3_bucket.logs: Creating...","type":"apply_start"}` + "\n" +
+							`{"@level":"info","@message":"aws_s3_bucket.logs: Creation complete after 1s [id=sandbox-logs]","type":"apply_complete"}` + "\n" +
+							`{"@level":"info","@message":"Apply complete! Resources: 1 added, 0 changed, 0 destroyed.","type":"change_summary"}` + "\n\x03"
+					}
+				}
 			}
 		}
 		payload := map[string]any{"data": serializeRun(run)}
@@ -456,16 +549,37 @@ func (f *FakeTFE) handleRunRoutes(w http.ResponseWriter, r *http.Request) {
 		action := parts[2]
 		switch action {
 		case "apply":
+			if !run.Confirmable || isFinalStatus(run.Status) {
+				status := run.Status
+				f.mu.Unlock()
+				writeConflictError(w, runID, action, status)
+				return
+			}
 			run.Status = "applying"
 			run.Confirmable = false
 			run.ConfirmedBy = "user-bob"
 			run.AutoAdvance = true
 			run.PollCount = 0
+			if run.ApplyID != "" {
+				run.ApplyStatus = "running"
+			}
 		case "cancel", "force-cancel":
+			if isFinalStatus(run.Status) {
+				status := run.Status
+				f.mu.Unlock()
+				writeConflictError(w, runID, action, status)
+				return
+			}
 			run.Status = "canceled"
 			run.Confirmable = false
 			run.CanceledBy = "user-bob"
 		case "discard":
+			if !run.Confirmable || isFinalStatus(run.Status) {
+				status := run.Status
+				f.mu.Unlock()
+				writeConflictError(w, runID, action, status)
+				return
+			}
 			run.Status = "discarded"
 			run.Confirmable = false
 			run.DiscardedBy = "user-bob"
@@ -474,6 +588,7 @@ func (f *FakeTFE) handleRunRoutes(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
+		f.actionCounts[runID]++
 		f.mu.Unlock()
 
 		// Intentionally respond with chunked 202 Accepted and an empty body to
@@ -497,30 +612,23 @@ func (f *FakeTFE) handlePlanRoutes(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	planID := parts[0]
 	switch parts[1] {
 	case "json-output-redacted":
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"format_version":    "1.2",
-			"terraform_version": "1.10.0",
-			"resource_changes": []any{
-				map[string]any{
-					"address": "aws_s3_bucket.logs",
-					"type":    "aws_s3_bucket",
-					"change":  map[string]any{"actions": []any{"create"}},
-				},
-			},
-			"variables": map[string]any{
-				"db_password": map[string]any{"value": "sandbox-secret-value"},
-			},
-		})
+		// Redirect cross-host from 127.0.0.1 to localhost so Go's http.Client
+		// strips Authorization, matching real HCP Terraform archivist behavior.
+		target := f.archivistBase() + "/archivist/plans/" + planID + "/json-output-redacted"
+		http.Redirect(w, r, target, http.StatusTemporaryRedirect)
 	case "json-output":
-		// Simulate restricted token permission returning 404 on unredacted plan JSON.
-		w.Header().Set("Content-Type", "application/vnd.api+json")
-		w.WriteHeader(http.StatusNotFound)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"errors": []any{map[string]any{"status": "404", "title": "not found"}},
-		})
+		if planID == "plan-planned" {
+			// Simulate restricted token permission returning 404 on unredacted plan JSON.
+			writeJSONAPI(w, http.StatusNotFound, map[string]any{
+				"errors": []any{map[string]any{"status": "404", "title": "not found"}},
+			})
+			return
+		}
+		target := f.archivistBase() + "/archivist/plans/" + planID + "/json-output"
+		http.Redirect(w, r, target, http.StatusTemporaryRedirect)
 	default:
 		http.NotFound(w, r)
 	}
@@ -528,13 +636,22 @@ func (f *FakeTFE) handlePlanRoutes(w http.ResponseWriter, r *http.Request) {
 
 func (f *FakeTFE) handleApplyRoutes(w http.ResponseWriter, r *http.Request) {
 	applyID := strings.TrimPrefix(r.URL.Path, "/api/v2/applies/")
+	status := "finished"
+	f.mu.Lock()
+	for _, run := range f.runs {
+		if run.ApplyID == applyID && run.ApplyStatus != "" {
+			status = run.ApplyStatus
+			break
+		}
+	}
+	f.mu.Unlock()
 	logURL := f.baseURL + "/archivist/logs/" + applyID + "?X-Amz-Signature=fake-sig"
 	writeJSONAPI(w, http.StatusOK, map[string]any{
 		"data": map[string]any{
 			"id":   applyID,
 			"type": "applies",
 			"attributes": map[string]any{
-				"status":       "finished",
+				"status":       status,
 				"log-read-url": logURL,
 			},
 		},
@@ -609,6 +726,16 @@ func writeJSONAPI(w http.ResponseWriter, status int, payload any) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
+func writeConflictError(w http.ResponseWriter, runID, action, status string) {
+	writeJSONAPI(w, http.StatusConflict, map[string]any{
+		"errors": []any{map[string]any{
+			"status": "409",
+			"title":  "transition not allowed",
+			"detail": fmt.Sprintf("cannot %s run %s in status %q", action, runID, status),
+		}},
+	})
+}
+
 // StartHTTPS starts the fake TFE server on an ephemeral loopback TLS port and
 // returns the server, its base URL, and the PEM-encoded CA certificate.
 func StartHTTPS(handler *FakeTFE) (*http.Server, string, []byte, error) {
@@ -627,15 +754,21 @@ func StartHTTPS(handler *FakeTFE) (*http.Server, string, []byte, error) {
 		Certificates: []tls.Certificate{cert},
 	})
 
-	baseURL := "https://" + ln.Addr().String()
+	addr := ln.Addr().String()
+	baseURL := "https://" + addr
 	handler.baseURL = baseURL
+	if _, port, splitErr := net.SplitHostPort(addr); splitErr == nil && port != "" {
+		handler.archivistBaseURL = "https://localhost:" + port
+	}
 
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {
-		_ = srv.Serve(tlsLn)
+		if serveErr := srv.Serve(tlsLn); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			fmt.Fprintf(os.Stderr, "faketfe server error: %v\n", serveErr)
+		}
 	}()
 
 	return srv, baseURL, caPEM, nil

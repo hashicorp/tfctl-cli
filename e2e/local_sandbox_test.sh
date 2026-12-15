@@ -23,12 +23,15 @@ trap cleanup EXIT
 
 cd "$root_dir"
 
-echo "==> Building dist/tfctl..."
-make bin
+echo "==> Building tfctl and faketfe binaries in sandbox..."
+tfctl_bin="$sandbox_dir/tfctl-bin"
+faketfe_bin="$sandbox_dir/faketfe"
+make bin BIN_PATH="$tfctl_bin"
+go build -o "$faketfe_bin" ./e2e/faketfe
 
 echo "==> Starting local HTTPS fake TFE server..."
 mkdir -p "$sandbox_dir/server" "$sandbox_dir/home" "$sandbox_dir/tfctl/profiles"
-go run ./e2e/faketfe --out-dir "$sandbox_dir/server" >"$sandbox_dir/server/url.txt" 2>"$sandbox_dir/server/stderr.log" &
+"$faketfe_bin" --out-dir "$sandbox_dir/server" >"$sandbox_dir/server/url.txt" 2>"$sandbox_dir/server/stderr.log" &
 server_pid=$!
 
 for _ in $(seq 1 50); do
@@ -45,6 +48,11 @@ if [ ! -s "$sandbox_dir/server/server.json" ]; then
 fi
 
 base_url="$(cat "$sandbox_dir/server/url.txt")"
+if [ -z "$base_url" ]; then
+  echo "fake TFE server produced an empty base URL:" >&2
+  cat "$sandbox_dir/server/stderr.log" >&2
+  exit 1
+fi
 host_port="${base_url#https://}"
 
 cat >"$sandbox_dir/tfctl/active_profile.hcl" <<'EOF'
@@ -68,16 +76,51 @@ sandbox_tfctl() {
     CHECKPOINT_DISABLE=1 \
     TFCTL_SKIP_MIGRATE=1 \
     SSL_CERT_FILE="$sandbox_dir/server/ca.pem" \
-    "$root_dir/dist/tfctl" "$@"
+    "$tfctl_bin" "$@"
+}
+
+assert_contains() {
+  local output="$1"
+  local expected="$2"
+  local label="$3"
+  if ! printf '%s\n' "$output" | grep -qF -- "$expected"; then
+    echo "Assertion failed for $label: expected output to contain '$expected'" >&2
+    printf '%s\n' "$output" >&2
+    exit 1
+  fi
 }
 
 echo "==> Running isolated CLI smoke checks against $base_url..."
-sandbox_tfctl auth status
-sandbox_tfctl get workspaces
-sandbox_tfctl run logs run-planned --plan
-sandbox_tfctl run plan run-planned
-sandbox_tfctl run status run-applied --details
-sandbox_tfctl run discard run-discardable --comment "not needed"
-sandbox_tfctl run apply run-planned --dry-run
-sandbox_tfctl run apply run-planned --comment "verified in sandbox" --wait
+out="$(sandbox_tfctl auth status)"
+printf '%s\n' "$out"
+assert_contains "$out" "sandbox-tester" "auth status"
+
+out="$(sandbox_tfctl get workspaces)"
+printf '%s\n' "$out"
+assert_contains "$out" "ws-app" "get workspaces"
+
+out="$(sandbox_tfctl run logs run-planned --plan)"
+printf '%s\n' "$out"
+assert_contains "$out" "Plan: 1 to add, 0 to change, 0 to destroy." "run logs"
+
+out="$(sandbox_tfctl run plan run-planned)"
+printf '%s\n' "$out"
+assert_contains "$out" "aws_s3_bucket.logs" "run plan"
+
+out="$(sandbox_tfctl run status run-applied --details)"
+printf '%s\n' "$out"
+assert_contains "$out" "sandbox-policy-scan" "run status --details"
+
+out="$(sandbox_tfctl run discard run-discardable --comment "not needed")"
+printf '%s\n' "$out"
+assert_contains "$out" "discard" "run discard"
+
+out="$(sandbox_tfctl run apply run-planned --dry-run 2>&1)"
+printf '%s\n' "$out"
+assert_contains "$out" "would apply run run-planned" "run apply --dry-run"
+
+out="$(sandbox_tfctl run apply run-planned --comment "verified in sandbox" --wait)"
+printf '%s\n' "$out"
+assert_contains "$out" "Run succeeded" "run apply --wait"
+
 echo "==> All isolated sandbox checks passed."
