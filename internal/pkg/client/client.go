@@ -64,7 +64,7 @@ func New(ctx context.Context, address, token string, defaultHeaders http.Header)
 		if resp != nil {
 			status = resp.StatusCode
 			if resp.Request != nil {
-				url = resp.Request.URL.String()
+				url = sanitizeLogURL(resp.Request.URL)
 				method = resp.Request.Method
 			}
 		}
@@ -252,7 +252,7 @@ type loggingTransport struct {
 
 func (t *loggingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	startTime := time.Now()
-	t.logger.Debug("HTTP request", "method", req.Method, "url", req.URL.String())
+	t.logger.Debug("HTTP request", "method", req.Method, "url", sanitizeLogURL(req.URL))
 	resp, err := t.inner.RoundTrip(req)
 	duration := time.Since(startTime)
 
@@ -262,4 +262,41 @@ func (t *loggingTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		t.logger.Debug("HTTP request error", "error", err)
 	}
 	return resp, err
+}
+
+// sanitizeLogURL removes credentials from a URL before it is written to debug
+// logs. Archivist URLs carry a token in the path, so only the scheme and host
+// are kept. For other URLs, a query string that contains presigned credentials
+// (e.g. X-Amz-Signature or Azure SAS sig) is redacted.
+func sanitizeLogURL(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if isArchivistURL(u) {
+		// Not built with url.URL, which would percent-encode the parentheses.
+		return u.Scheme + "://" + u.Host + "/(redacted)"
+	}
+	if u.RawQuery == "" {
+		return u.String()
+	}
+	q := u.RawQuery
+	for _, marker := range []string{"Signature=", "X-Amz-Security-Token=", "token=", "sig="} {
+		if strings.Contains(q, marker) {
+			copyURL := *u
+			copyURL.RawQuery = "(redacted)"
+			return copyURL.String()
+		}
+	}
+	return u.String()
+}
+
+// isArchivistURL reports whether u addresses an archivist object, either on
+// HCP Terraform or on a self-hosted Terraform Enterprise instance.
+func isArchivistURL(u *url.URL) bool {
+	const archivistHost = "archivist.terraform.io"
+	host := strings.ToLower(u.Hostname())
+	return host == archivistHost ||
+		strings.HasSuffix(host, "."+archivistHost) ||
+		strings.Contains(u.Path, "/_archivist/") ||
+		strings.Contains(u.Path, "/v1/object/")
 }

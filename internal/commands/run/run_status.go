@@ -6,15 +6,14 @@ package run
 import (
 	"context"
 	"fmt"
-	"strings"
 
+	"github.com/hashicorp/tfctl-cli/internal/commands/cmdutil"
 	"github.com/hashicorp/tfctl-cli/internal/pkg/client"
 	"github.com/hashicorp/tfctl-cli/internal/pkg/cmd"
 	"github.com/hashicorp/tfctl-cli/internal/pkg/flagvalue"
 	"github.com/hashicorp/tfctl-cli/internal/pkg/format"
 	"github.com/hashicorp/tfctl-cli/internal/pkg/heredoc"
 	"github.com/hashicorp/tfctl-cli/internal/pkg/iostreams"
-	terraformcfg "github.com/hashicorp/tfctl-cli/internal/pkg/terraform"
 	"github.com/hashicorp/tfctl-cli/version"
 )
 
@@ -77,16 +76,7 @@ func NewCmdRunStatus(inv *cmd.Invocation) *cmd.Command {
 				return cmd.ErrDisplayUsage
 			}
 
-			org := organization
-			if org == "" {
-				org = inv.Profile.DefaultOrganization
-			}
-			if org == "" {
-				cfg, err := terraformcfg.FindCloudConfig(".")
-				if err == nil && cfg.Organization != "" {
-					org = cfg.Organization
-				}
-			}
+			org := cmdutil.ResolveOrganization(inv.Profile.DefaultOrganization, organization)
 
 			apiClient, err := inv.NewAPIClient()
 			if err != nil {
@@ -110,22 +100,7 @@ func NewCmdRunStatus(inv *cmd.Invocation) *cmd.Command {
 // severity: terraform diagnostics, policy check failures, policy evaluation failures, and
 // task failures.
 func runStatus(ctx context.Context, opts *StatusOpts) error {
-	resolver := client.NewResolver(opts.Client, false, false)
-
-	id := opts.ID
-	resourceType := "workspaces"
-	switch {
-	case strings.HasPrefix(id, "run-"):
-		resourceType = "runs"
-	case strings.HasPrefix(id, "ws-"):
-		resourceType = "workspaces"
-	default:
-		if opts.Organization == "" {
-			return fmt.Errorf("--organization is required when specifying a workspace name")
-		}
-	}
-
-	runID, err := resolver.RunOrCurrentRun(ctx, opts.Organization, resourceType, id)
+	runID, err := resolveRunID(ctx, opts.Client, opts.Organization, opts.ID)
 	if err != nil {
 		return err
 	}
