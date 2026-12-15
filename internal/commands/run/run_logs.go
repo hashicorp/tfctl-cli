@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -19,11 +20,23 @@ import (
 	"github.com/hashicorp/tfctl-cli/internal/pkg/format"
 	"github.com/hashicorp/tfctl-cli/internal/pkg/heredoc"
 	"github.com/hashicorp/tfctl-cli/internal/pkg/iostreams"
+	"github.com/hashicorp/tfctl-cli/internal/pkg/logging"
 	"github.com/hashicorp/tfctl-cli/internal/pkg/redact"
 	"github.com/hashicorp/tfctl-cli/version"
 )
 
 const defaultLogPollInterval = 2 * time.Second
+
+// errFollowTimeout identifies the expiry of --timeout.
+var errFollowTimeout = errors.New("--follow timeout exceeded")
+
+var (
+	// The private key markers must match the block pattern in redact.MaskText.
+	rePrivateKeyBegin = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
+	rePrivateKeyEnd   = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+
+	reBackticks = regexp.MustCompile("`+")
+)
 
 // LogsOpts stores the options parsed from flags for the `run logs` command.
 type LogsOpts struct {
@@ -92,7 +105,7 @@ func NewCmdRunLogs(inv *cmd.Invocation) *cmd.Command {
 				},
 				{
 					Name:          "raw",
-					Description:   "Print raw log lines without formatting Terraform JSON log entries.",
+					Description:   "Print raw log lines without formatting Terraform JSON log entries. Preserves ANSI color codes, also with --no-color.",
 					Value:         flagvalue.Simple(false, &opts.Raw),
 					IsBooleanFlag: true,
 				},
@@ -105,7 +118,7 @@ func NewCmdRunLogs(inv *cmd.Invocation) *cmd.Command {
 				},
 				{
 					Name:         "timeout",
-					Description:  "With --follow, maximum time to wait for the phase to finish (e.g. \"10m\", \"1h\").",
+					Description:  "Requires --follow. Maximum time to wait for the phase to finish (e.g. \"10m\", \"1h\").",
 					Value:        flagvalue.Duration(0, &opts.Timeout),
 					Autocomplete: complete.PredictSet("5m", "10m", "30m", "1h"),
 				},
@@ -149,6 +162,12 @@ func runLogs(ctx context.Context, opts *LogsOpts) error {
 	if opts.Plan && opts.Apply {
 		return errors.New("cannot specify both --plan and --apply")
 	}
+	if opts.Timeout < 0 {
+		return errors.New("--timeout must not be negative")
+	}
+	if opts.Timeout > 0 && !opts.Follow {
+		return errors.New("--timeout requires --follow")
+	}
 
 	phase := client.LogPhaseAuto
 	if opts.Plan {
@@ -161,6 +180,7 @@ func runLogs(ctx context.Context, opts *LogsOpts) error {
 	if err != nil {
 		return err
 	}
+	logging.FromContext(ctx).Debug("selected log phase", "run_id", runID, "phase", phase, "follow", opts.Follow)
 
 	if opts.Follow {
 		return followRunLogs(ctx, opts, runID, phase)
@@ -171,16 +191,19 @@ func runLogs(ctx context.Context, opts *LogsOpts) error {
 		return err
 	}
 
-	return opts.Output.Display(&logsDisplayer{
-		runLog: runLog,
-		raw:    opts.Raw,
-	})
+	return opts.Output.Display(newLogsDisplayer(runLog, opts.Raw, opts.IO.ColorEnabled()))
 }
 
+// followRunLogs polls the log of one phase until that phase finishes.
+//
+// Structured output formats (--json, --jq, --markdown) require the complete
+// payload to remain valid, so they render once at the end.
 func followRunLogs(ctx context.Context, opts *LogsOpts, runID string, phase client.LogPhase) error {
+	logger := logging.FromContext(ctx)
+
 	if opts.Timeout > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeoutCause(ctx, opts.Timeout, errors.New("--follow timeout exceeded"))
+		ctx, cancel = context.WithTimeoutCause(ctx, opts.Timeout, fmt.Errorf("%w after %s", errFollowTimeout, opts.Timeout))
 		defer cancel()
 	}
 
@@ -189,62 +212,177 @@ func followRunLogs(ctx context.Context, opts *LogsOpts, runID string, phase clie
 		interval = defaultLogPollInterval
 	}
 
-	// Structured output formats (--json, --jq, --markdown) require the complete
-	// payload to remain valid, so wait until completion and render once.
 	streamText := !opts.Output.GetFormat().IsJSONOrAgent() && opts.Output.GetFormat() != format.Markdown
-	printedLines := 0
+	// offset is the number of bytes of RunLog.Raw that are already handled.
+	offset := 0
+	endedStatus := ""
 
 	for {
 		runLog, err := opts.Client.FetchRunLog(ctx, runID, phase)
-		if err != nil {
-			return err
-		}
-
-		if streamText {
-			content := strings.TrimRight(selectLogText(runLog, opts.Raw), "\n")
-			if r := opts.Output.Redactor(); r.Enabled() {
-				content = r.MaskText(content)
+		switch {
+		case errors.Is(err, client.ErrLogNotReady) && ctx.Err() == nil:
+			if endedStatus != "" {
+				return fmt.Errorf("run %s ended with status %q: %w", runID, endedStatus, err)
 			}
-			if content != "" {
-				lines := strings.Split(content, "\n")
-				for ; printedLines < len(lines); printedLines++ {
-					fmt.Fprintln(opts.IO.Out(), lines[printedLines])
-				}
-			}
-		}
+			logger.Debug("run log is not ready, retrying", "run_id", runID, "phase", phase, "error", err)
 
-		if runLog.Complete {
+			// The log can appear between the fetch and this status check, so
+			// fetch one more time after the run ends.
+			endedStatus, err = terminalRunStatus(ctx, opts.Client, runID)
+			if err != nil {
+				return followError(ctx, err)
+			}
+		case err != nil:
+			return followError(ctx, err)
+		default:
+			if phase == client.LogPhaseAuto {
+				// An auto-apply run can start its apply before the plan log is
+				// fully read. Stay on one phase, because offset applies to it.
+				phase = client.LogPhase(runLog.Phase)
+				logger.Debug("pinned log phase", "run_id", runID, "phase", phase)
+			}
+			logger.Debug("polled run log", "run_id", runID, "phase", phase, "status", runLog.Status,
+				"bytes", len(runLog.Raw), "offset", offset, "complete", runLog.Complete)
+
 			if streamText {
-				opts.Output.ReportRedactions()
-				return nil
+				n, err := writeLogChunk(opts, runLog, offset)
+				if err != nil {
+					return fmt.Errorf("writing log: %w", err)
+				}
+				offset += n
 			}
-			return opts.Output.Display(&logsDisplayer{
-				runLog: runLog,
-				raw:    opts.Raw,
-			})
+
+			if runLog.Complete {
+				logger.Debug("run log is complete", "run_id", runID, "phase", phase, "status", runLog.Status)
+				if streamText {
+					opts.Output.ReportRedactions()
+					return nil
+				}
+				return opts.Output.Display(newLogsDisplayer(runLog, opts.Raw, opts.IO.ColorEnabled()))
+			}
 		}
 
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return followError(ctx, ctx.Err())
 		case <-time.After(interval):
 		}
 	}
 }
 
-func selectLogText(runLog *client.RunLog, raw bool) string {
-	if runLog == nil {
+// followError returns the --follow timeout error if the timeout caused err.
+// Otherwise it returns err, which keeps context.Canceled for the exit code.
+func followError(ctx context.Context, err error) error {
+	if cause := context.Cause(ctx); errors.Is(cause, errFollowTimeout) {
+		return cause
+	}
+	return err
+}
+
+// terminalRunStatus returns the run status if the run cannot proceed, and an
+// empty string if a phase log can still appear.
+func terminalRunStatus(ctx context.Context, c *client.Client, runID string) (string, error) {
+	resp, err := c.TFE.API.Runs().ById(runID).Get(ctx, nil)
+	if err != nil {
+		return "", fmt.Errorf("fetching run %s: %w", runID, err)
+	}
+	if resp == nil || resp.GetData() == nil || resp.GetData().GetAttributes() == nil ||
+		resp.GetData().GetAttributes().GetStatus() == nil {
+		return "", nil
+	}
+
+	// client.ClassifyRunStatus is not used, because it also settles on statuses
+	// that a person can still move forward, such as policy_override and
+	// planned_and_saved.
+	switch status := resp.GetData().GetAttributes().GetStatus().String(); status {
+	case "applied", "planned_and_finished", "errored", "canceled", "force_canceled", "discarded", "policy_soft_failed":
+		return status, nil
+	default:
+		return "", nil
+	}
+}
+
+// writeLogChunk writes the part of the log after offset that is safe to show,
+// and returns the number of bytes of RunLog.Raw that it handled.
+//
+// While the log is incomplete, it holds back a partial last line and a private
+// key block that has no END marker, because redaction can only mask a block
+// that it sees as a whole.
+func writeLogChunk(opts *LogsOpts, runLog *client.RunLog, offset int) (int, error) {
+	// A response can be shorter than an earlier one. Wait for the log to grow
+	// past offset again rather than repeat output.
+	pending := runLog.Raw[min(offset, len(runLog.Raw)):]
+	if !runLog.Complete {
+		pending = pending[:strings.LastIndexByte(pending, '\n')+1]
+	}
+
+	var out strings.Builder
+	consumed := 0
+	keyOpen := false
+	// Position in pending and in out of the line that opened the key block.
+	keyPending, keyOut := 0, 0
+
+	for line := range strings.Lines(pending) {
+		rendered := renderLogLine(strings.TrimSuffix(line, "\n"), opts)
+
+		// Look for the markers in the rendered text, which is what the redactor
+		// sees.
+		for rest := rendered; ; {
+			marker := rePrivateKeyBegin
+			if keyOpen {
+				marker = rePrivateKeyEnd
+			}
+			loc := marker.FindStringIndex(rest)
+			if loc == nil {
+				break
+			}
+			if !keyOpen {
+				keyPending, keyOut = consumed, out.Len()
+			}
+			keyOpen = !keyOpen
+			rest = rest[loc[1]:]
+		}
+
+		out.WriteString(rendered)
+		consumed += len(line)
+	}
+
+	text := out.String()
+	if keyOpen && !runLog.Complete {
+		text, consumed = text[:keyOut], keyPending
+	}
+	if text == "" {
+		return consumed, nil
+	}
+
+	// Mask without the last newline, because an unterminated private key block
+	// is masked to the end of the text.
+	text = opts.Output.Redactor().MaskText(strings.TrimSuffix(text, "\n"))
+	_, err := fmt.Fprintln(opts.IO.Out(), text)
+	return consumed, err
+}
+
+// renderLogLine renders one log line with its newline. It returns an empty
+// string for a Terraform JSON entry that has nothing to show, and keeps a line
+// that is blank in the log.
+func renderLogLine(line string, opts *LogsOpts) string {
+	if opts.Raw || line == "" {
+		return line + "\n"
+	}
+	rendered := client.FormatLog(line)
+	if rendered == "" {
 		return ""
 	}
-	if raw {
-		return runLog.Raw
+	if !opts.IO.ColorEnabled() {
+		rendered = stripANSI(rendered)
 	}
-	return runLog.Formatted
+	return rendered + "\n"
 }
 
 type logsDisplayer struct {
 	runLog *client.RunLog
-	raw    bool
+	// text is the content for the formats that do not show the full payload.
+	text string
 }
 
 var (
@@ -253,6 +391,17 @@ var (
 	_ format.Redactable    = (*logsDisplayer)(nil)
 )
 
+func newLogsDisplayer(runLog *client.RunLog, raw, color bool) *logsDisplayer {
+	text := runLog.Raw
+	if !raw {
+		text = runLog.Formatted
+		if !color {
+			text = stripANSI(text)
+		}
+	}
+	return &logsDisplayer{runLog: runLog, text: text}
+}
+
 func (d *logsDisplayer) DefaultFormat() format.Format { return format.Pretty }
 func (d *logsDisplayer) Payload() any                 { return d.runLog }
 func (d *logsDisplayer) FieldTemplates() []format.Field {
@@ -260,19 +409,33 @@ func (d *logsDisplayer) FieldTemplates() []format.Field {
 }
 
 func (d *logsDisplayer) Redacted(r *redact.Redactor) format.Displayer {
-	if !r.Enabled() || d.runLog == nil {
+	if !r.Enabled() {
 		return d
 	}
 	copied := *d.runLog
 	copied.Raw = r.MaskText(copied.Raw)
 	copied.Formatted = r.MaskText(copied.Formatted)
-	return &logsDisplayer{runLog: &copied, raw: d.raw}
+	return &logsDisplayer{runLog: &copied, text: r.MaskText(d.text)}
 }
 
+// StringPayload returns the log without its last newline, because the outputter
+// adds one.
 func (d *logsDisplayer) StringPayload(f format.Format) string {
-	content := selectLogText(d.runLog, d.raw)
+	content := strings.TrimSuffix(d.text, "\n")
 	if f == format.Markdown {
-		return fmt.Sprintf("```text\n%s\n```", stripANSI(content))
+		content = stripANSI(content)
+		fence := markdownFence(content)
+		return fmt.Sprintf("%stext\n%s\n%s", fence, content, fence)
 	}
 	return content
+}
+
+// markdownFence returns a code fence that is longer than every backtick run in
+// content, so that the content cannot close it.
+func markdownFence(content string) string {
+	length := 3
+	for _, run := range reBackticks.FindAllString(content, -1) {
+		length = max(length, len(run)+1)
+	}
+	return strings.Repeat("`", length)
 }
