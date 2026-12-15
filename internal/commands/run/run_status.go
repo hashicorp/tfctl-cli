@@ -57,6 +57,7 @@ func NewCmdRunStatus(inv *cmd.Invocation) *cmd.Command {
 			Local: []*cmd.Flag{
 				{
 					Name:        "organization",
+					Shorthand:   "o",
 					Description: "Organization name (defaults to profile or terraform cloud config context)",
 					Value:       flagvalue.Simple("", &organization),
 				},
@@ -121,6 +122,11 @@ func runStatus(ctx context.Context, opts *StatusOpts) error {
 
 	if err := opts.Output.Display(&summaryDisplayer{summary: summary, io: opts.IO}); err != nil {
 		return err
+	}
+
+	if summary.Incomplete {
+		fmt.Fprintf(opts.IO.Err(), "%s some policy checks or run task results could not be fetched, so the details are incomplete. Use --debug for more information.\n",
+			opts.IO.ColorScheme().WarningLabel())
 	}
 
 	switch summary.Status {

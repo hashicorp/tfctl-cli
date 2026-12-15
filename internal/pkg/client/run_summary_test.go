@@ -5,11 +5,19 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+
+	tfe "github.com/hashicorp/go-tfe/v2"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestParseDiagnostics_Structured(t *testing.T) {
@@ -326,5 +334,273 @@ func TestNewRunSummary_ApplyErrorFetchesRunOnce(t *testing.T) {
 	}
 	if summary.Phase != "apply" || len(summary.Diagnostics) != 1 {
 		t.Errorf("unexpected summary: %+v", summary)
+	}
+}
+
+// detailsServer serves a run with two task stages, two policy checks, and
+// per-path overrides. It records every request URI.
+func detailsServer(t *testing.T, overrides map[string]http.HandlerFunc) (*Client, func() []string) {
+	t.Helper()
+
+	var (
+		mu       sync.Mutex
+		requests []string
+	)
+	bodies := map[string]string{
+		"/api/v2/runs/run-d": `{"data":{"id":"run-d","type":"runs","attributes":{"status":"applied"},"relationships":{
+			"created-by":{"data":{"id":"user-1","type":"users"}},
+			"confirmed-by":{"data":{"id":"user-2","type":"users"}},
+			"canceled-by":{"data":{"id":"user-3","type":"users"}}}},
+			"included":[{"id":"user-1","type":"users","attributes":{"username":"alice"}}]}`,
+		"/api/v2/users/user-2": `{"data":{"id":"user-2","type":"users","attributes":{"username":"bob"}}}`,
+		"/api/v2/runs/run-d/policy-checks": `{"data":[
+			{"id":"polchk-org","type":"policy-checks","attributes":{"status":"passed","scope":"organization"}},
+			{"id":"polchk-ws","type":"policy-checks","attributes":{"status":"passed","scope":"workspace"}}]}`,
+		"/api/v2/policy-checks/polchk-org/output": "org sentinel log",
+		"/api/v2/policy-checks/polchk-ws/output":  "ws sentinel log",
+		"/api/v2/runs/run-d/task-stages": `{"data":[
+			{"id":"ts-2","type":"task-stages","attributes":{"stage":"pre_apply","status":"passed"},"relationships":{
+				"task-results":{"data":[{"id":"taskrs-3","type":"task-results"}]}}},
+			{"id":"ts-1","type":"task-stages","attributes":{"stage":"post_plan","status":"failed"},"relationships":{
+				"policy-evaluations":{"data":[{"id":"poleval-1","type":"policy-evaluations"},{"id":"poleval-2","type":"policy-evaluations"}]},
+				"task-results":{"data":[{"id":"taskrs-1","type":"task-results"},{"id":"taskrs-2","type":"task-results"}]}}}]}`,
+		"/api/v2/policy-evaluations/poleval-1":                     `{"data":{"id":"poleval-1","type":"policy-evaluations","attributes":{"policy-kind":"sentinel"}}}`,
+		"/api/v2/policy-evaluations/poleval-2":                     `{"data":{"id":"poleval-2","type":"policy-evaluations","attributes":{"policy-kind":"opa"}}}`,
+		"/api/v2/policy-evaluations/poleval-1/policy-set-outcomes": `{"data":[{"id":"psout-1","type":"policy-set-outcomes","attributes":{"policy-set-name":"set-1"}}]}`,
+		"/api/v2/policy-evaluations/poleval-2/policy-set-outcomes": `{"data":[{"id":"psout-2","type":"policy-set-outcomes","attributes":{"policy-set-name":"set-2"}}]}`,
+		"/api/v2/task-results/taskrs-1":                            `{"data":{"id":"taskrs-1","type":"task-results","attributes":{"task-name":"task-1","status":"failed"}}}`,
+		"/api/v2/task-results/taskrs-2":                            `{"data":{"id":"taskrs-2","type":"task-results","attributes":{"task-name":"task-2","status":"passed"}}}`,
+		"/api/v2/task-results/taskrs-3":                            `{"data":{"id":"taskrs-3","type":"task-results","attributes":{"task-name":"task-3","status":"passed"}}}`,
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests = append(requests, r.URL.RequestURI())
+		mu.Unlock()
+
+		if h, ok := overrides[r.URL.Path]; ok {
+			h(w, r)
+			return
+		}
+		body, ok := bodies[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/vnd.api+json")
+		if strings.HasSuffix(r.URL.Path, "/output") {
+			w.Header().Set("Content-Type", "application/octet-stream")
+		}
+		fmt.Fprint(w, body)
+	}))
+	t.Cleanup(srv.Close)
+
+	c, err := New(context.Background(), srv.URL, "test-token", nil)
+	require.NoError(t, err)
+	return c, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(requests)
+	}
+}
+
+func respondWith(body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.api+json")
+		fmt.Fprint(w, body)
+	}
+}
+
+func taskNames(s *RunSummary) []string {
+	var names []string
+	for _, tr := range s.TaskResults {
+		names = append(names, tr.TaskName)
+	}
+	return names
+}
+
+func policySetNames(s *RunSummary) []string {
+	var names []string
+	for _, pe := range s.PolicyEvaluations {
+		names = append(names, pe.PolicySetName)
+	}
+	return names
+}
+
+func TestRunSummaryDetails_Actors(t *testing.T) {
+	t.Parallel()
+
+	c, requests := detailsServer(t, nil)
+	summary, err := NewRunSummaryWithOptions(context.Background(), c, "run-d", SummaryOptions{IncludeDetails: true})
+	require.NoError(t, err)
+
+	// user-1 is side-loaded, user-2 needs a lookup, and the lookup of user-3 fails.
+	require.Equal(t, &RunActors{CreatedBy: "alice", ConfirmedBy: "bob", CanceledBy: "user-3"}, summary.Actors)
+
+	got := requests()
+	assert.Contains(t, got, "/api/v2/runs/run-d?include=created_by")
+	assert.Contains(t, got, "/api/v2/users/user-2")
+	assert.NotContains(t, got, "/api/v2/users/user-1")
+	for _, uri := range got {
+		assert.NotContains(t, uri, "confirmed_by")
+	}
+}
+
+func TestRunSummaryDetails_LoadsAllChecks(t *testing.T) {
+	t.Parallel()
+
+	c, _ := detailsServer(t, nil)
+	summary, err := NewRunSummaryWithOptions(context.Background(), c, "run-d", SummaryOptions{IncludeDetails: true})
+	require.NoError(t, err)
+
+	assert.False(t, summary.Incomplete)
+	assert.Empty(t, summary.Phase, "a passing check must not change the run phase")
+	assert.Equal(t, []string{"task-1", "task-2", "task-3"}, taskNames(summary))
+	assert.Equal(t, []string{"set-1", "set-2"}, policySetNames(summary))
+	assert.Equal(t, []PolicyCheckResult{
+		{Scope: "organization", Status: "passed", Log: "org sentinel log"},
+		{Scope: "workspace", Status: "passed", Log: "ws sentinel log"},
+	}, summary.PolicyChecks)
+}
+
+func TestRunSummaryDetails_ContinuesAfterItemErrors(t *testing.T) {
+	t.Parallel()
+
+	c, _ := detailsServer(t, map[string]http.HandlerFunc{
+		"/api/v2/task-results/taskrs-1":                            http.NotFound,
+		"/api/v2/policy-evaluations/poleval-1/policy-set-outcomes": http.NotFound,
+		"/api/v2/policy-checks/polchk-org/output":                  http.NotFound,
+	})
+	summary, err := NewRunSummaryWithOptions(context.Background(), c, "run-d", SummaryOptions{IncludeDetails: true})
+	require.NoError(t, err)
+
+	assert.True(t, summary.Incomplete)
+	assert.Equal(t, []string{"task-2", "task-3"}, taskNames(summary))
+	assert.Equal(t, []string{"set-2"}, policySetNames(summary))
+	assert.Equal(t, []PolicyCheckResult{
+		{Scope: "organization", Status: "passed"},
+		{Scope: "workspace", Status: "passed", Log: "ws sentinel log"},
+	}, summary.PolicyChecks)
+}
+
+// erroredRun makes the base summary load the failed post_plan stage before the
+// details are loaded.
+func erroredRun() map[string]http.HandlerFunc {
+	return map[string]http.HandlerFunc{
+		"/api/v2/runs/run-d":               respondWith(`{"data":{"id":"run-d","type":"runs","attributes":{"status":"errored"}}}`),
+		"/api/v2/runs/run-d/plan":          respondWith(`{"data":{"id":"plan-1","type":"plans","attributes":{"status":"finished"}}}`),
+		"/api/v2/runs/run-d/policy-checks": respondWith(`{"data":[]}`),
+	}
+}
+
+func TestRunSummaryDetails_ReloadsStagesAfterFailure(t *testing.T) {
+	t.Parallel()
+
+	c, _ := detailsServer(t, erroredRun())
+
+	base, err := NewRunSummary(context.Background(), c, "run-d")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"task-1", "task-2"}, taskNames(base))
+
+	summary, err := NewRunSummaryWithOptions(context.Background(), c, "run-d", SummaryOptions{IncludeDetails: true})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"task-1", "task-2", "task-3"}, taskNames(summary))
+	assert.Equal(t, []string{"set-1", "set-2"}, policySetNames(summary))
+	assert.False(t, summary.Incomplete)
+}
+
+func TestRunSummaryDetails_KeepsFailedStageWhenListingFails(t *testing.T) {
+	t.Parallel()
+
+	var listings atomic.Int64
+	overrides := erroredRun()
+	stages := respondWith(`{"data":[{"id":"ts-1","type":"task-stages","attributes":{"stage":"post_plan","status":"failed"},
+		"relationships":{"task-results":{"data":[{"id":"taskrs-1","type":"task-results"}]}}}]}`)
+	overrides["/api/v2/runs/run-d/task-stages"] = func(w http.ResponseWriter, r *http.Request) {
+		if listings.Add(1) > 1 {
+			http.NotFound(w, r)
+			return
+		}
+		stages(w, r)
+	}
+
+	c, _ := detailsServer(t, overrides)
+	summary, err := NewRunSummaryWithOptions(context.Background(), c, "run-d", SummaryOptions{IncludeDetails: true})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"task-1"}, taskNames(summary))
+	assert.True(t, summary.Incomplete)
+}
+
+func TestRunSummaryDetails_FailedStageItemError(t *testing.T) {
+	t.Parallel()
+
+	overrides := erroredRun()
+	overrides["/api/v2/task-results/taskrs-1"] = http.NotFound
+	c, _ := detailsServer(t, overrides)
+
+	// Without details, the lookup error is still fatal.
+	_, err := NewRunSummary(context.Background(), c, "run-d")
+	require.Error(t, err)
+
+	summary, err := NewRunSummaryWithOptions(context.Background(), c, "run-d", SummaryOptions{IncludeDetails: true})
+	require.NoError(t, err)
+	assert.True(t, summary.Incomplete)
+	assert.Equal(t, "post_plan", summary.Phase)
+	assert.Equal(t, []string{"task-2", "task-3"}, taskNames(summary))
+}
+
+func TestRunSummaryDetails_FailedPolicyCheckOutputError(t *testing.T) {
+	t.Parallel()
+
+	overrides := erroredRun()
+	overrides["/api/v2/runs/run-d/policy-checks"] = respondWith(`{"data":[{"id":"polchk-org","type":"policy-checks","attributes":{"status":"hard_failed","scope":"organization"}}]}`)
+	overrides["/api/v2/policy-checks/polchk-org/output"] = http.NotFound
+	c, _ := detailsServer(t, overrides)
+
+	summary, err := NewRunSummaryWithOptions(context.Background(), c, "run-d", SummaryOptions{IncludeDetails: true})
+	require.NoError(t, err)
+	assert.True(t, summary.Incomplete)
+	assert.Equal(t, "policy_check", summary.Phase)
+	assert.Equal(t, []PolicyCheckResult{{Scope: "organization", Status: "hard_failed"}}, summary.PolicyChecks)
+	assert.Equal(t, []string{"task-1", "task-2", "task-3"}, taskNames(summary))
+}
+
+func TestWrapPlanJSONError(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		status      int
+		unredacted  bool
+		unavailable bool
+		want        []string
+		notWant     []string
+	}{
+		{"404 redacted", http.StatusNotFound, false, true, []string{"read-plan permissions"}, []string{"--unredacted"}},
+		{"403 unredacted", http.StatusForbidden, true, true, []string{"without --unredacted"}, nil},
+		{"422 redacted", http.StatusUnprocessableEntity, false, true, []string{">= 0.15.2", "--unredacted", ">= 0.12"}, nil},
+		{"422 unredacted", http.StatusUnprocessableEntity, true, true, []string{">= 0.12"}, []string{"0.15.2", "--unredacted"}},
+		{"401", http.StatusUnauthorized, false, false, []string{"401"}, nil},
+		{"500", http.StatusInternalServerError, false, false, []string{"500"}, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := wrapPlanJSONError("plan-1", "json-output", tt.unredacted, &tfe.APIError{StatusCode: tt.status})
+			for _, want := range tt.want {
+				assert.ErrorContains(t, err, want)
+			}
+			for _, notWant := range tt.notWant {
+				assert.NotContains(t, err.Error(), notWant)
+			}
+
+			// An unavailable plan must not expose the API error, because the CLI
+			// would print generic text instead of the hint. Other errors must
+			// expose it, because the CLI selects the exit code from it.
+			var apiErr *tfe.APIError
+			assert.Equal(t, tt.unavailable, errors.Is(err, ErrPlanJSONUnavailable))
+			assert.Equal(t, !tt.unavailable, errors.As(err, &apiErr))
+		})
 	}
 }

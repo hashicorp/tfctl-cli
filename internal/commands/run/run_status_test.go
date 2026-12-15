@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -990,6 +991,7 @@ func TestSummaryDisplayer_RedactedCoversAllTextFields(t *testing.T) {
 	const secret = "AKIAIOSFODNN7EXAMPLE"
 	snippetContext := "resource " + secret
 	summary := &client.RunSummary{
+		PolicyChecks: []client.PolicyCheckResult{{Scope: "organization", Status: "passed", Log: "log " + secret}},
 		Diagnostics: []client.Diagnostic{{
 			Severity: "error",
 			Summary:  secret,
@@ -1060,4 +1062,118 @@ func TestStringPayload_WarningDoesNotHideRawLog(t *testing.T) {
 		assert.Contains(t, got, "fatal: exit 1")
 	}
 	assert.NotContains(t, d.StringPayload(format.Markdown), "\x1b")
+}
+
+func TestStringPayload_Details(t *testing.T) {
+	t.Parallel()
+
+	passingTasks := []client.TaskResult{{TaskName: "cost-check", Status: "passed", EnforcementLevel: "advisory"}}
+	formats := []format.Format{format.Pretty, format.Markdown}
+
+	t.Run("errored run shows message, raw log, and passing tasks", func(t *testing.T) {
+		t.Parallel()
+		d := &summaryDisplayer{io: iostreams.Test(), summary: &client.RunSummary{
+			Details: true, Message: "Run errored", RawLog: "fatal: exit 1", TaskResults: passingTasks,
+		}}
+		for _, f := range formats {
+			got := d.StringPayload(f)
+			assert.True(t, strings.HasPrefix(got, "Run errored"), got)
+			assert.Equal(t, 1, strings.Count(got, "fatal: exit 1"))
+			assert.Contains(t, got, "cost-check")
+		}
+	})
+
+	t.Run("raw log is not duplicated after warnings", func(t *testing.T) {
+		t.Parallel()
+		d := &summaryDisplayer{io: iostreams.Test(), summary: &client.RunSummary{
+			Details: true, Message: "Run errored", RawLog: "fatal: exit 1",
+			Diagnostics: []client.Diagnostic{{Severity: "warning", Summary: "deprecated"}},
+		}}
+		for _, f := range formats {
+			got := d.StringPayload(f)
+			assert.Contains(t, got, "deprecated")
+			assert.Equal(t, 1, strings.Count(got, "fatal: exit 1"))
+		}
+	})
+
+	t.Run("message only has no divider", func(t *testing.T) {
+		t.Parallel()
+		d := &summaryDisplayer{io: iostreams.Test(), summary: &client.RunSummary{Details: true, Message: "Run succeeded"}}
+		assert.Equal(t, "Run succeeded", d.StringPayload(format.Pretty))
+	})
+
+	t.Run("all policy checks replace the single failed check", func(t *testing.T) {
+		t.Parallel()
+		d := &summaryDisplayer{io: iostreams.Test(), summary: &client.RunSummary{
+			Details: true, Message: "Run errored",
+			PolicyCheckLog: "ws log", PolicyCheckScope: "workspace", PolicyCheckStatus: "hard_failed",
+			PolicyChecks: []client.PolicyCheckResult{
+				{Scope: "organization", Status: "passed", Log: "org log"},
+				{Scope: "workspace", Status: "hard_failed", Log: "ws log"},
+				{Scope: "other", Status: "queued"},
+			},
+		}}
+		for _, f := range formats {
+			got := d.StringPayload(f)
+			assert.Contains(t, got, "org log")
+			assert.Contains(t, got, "Organization Policy Check passed.")
+			assert.Equal(t, 1, strings.Count(got, "ws log"))
+			assert.Contains(t, got, "Workspace Policy Check hard failed.")
+			assert.Contains(t, got, "Policy Check (other) queued.")
+		}
+	})
+
+	t.Run("output without details is unchanged", func(t *testing.T) {
+		t.Parallel()
+		d := &summaryDisplayer{io: iostreams.Test(), summary: &client.RunSummary{Message: "Run errored", TaskResults: passingTasks}}
+		assert.NotContains(t, d.StringPayload(format.Pretty), "Run errored")
+	})
+}
+
+func TestRunStatus_DetailsConfirmableAndIncomplete(t *testing.T) {
+	t.Parallel()
+
+	c := testAPI(t, routeMap{
+		"GET /api/v2/runs/run-1": func(w http.ResponseWriter, _ *http.Request) {
+			jsonapi(w, map[string]any{"data": map[string]any{
+				"id": "run-1", "type": "runs",
+				"attributes": map[string]any{"status": "planned", "actions": map[string]any{"is-confirmable": true}},
+			}})
+		},
+		"GET /api/v2/runs/run-1/policy-checks": func(w http.ResponseWriter, _ *http.Request) {
+			jsonapi(w, map[string]any{"data": []any{}})
+		},
+		"GET /api/v2/runs/run-1/task-stages": func(w http.ResponseWriter, _ *http.Request) {
+			jsonapi(w, map[string]any{"data": []any{map[string]any{
+				"id": "ts-1", "type": "task-stages",
+				"attributes": map[string]any{"stage": "post_plan", "status": "passed"},
+				"relationships": map[string]any{"task-results": map[string]any{"data": []any{
+					map[string]any{"id": "taskrs-bad", "type": "task-results"},
+					map[string]any{"id": "taskrs-ok", "type": "task-results"},
+				}}},
+			}}})
+		},
+		"GET /api/v2/task-results/taskrs-bad": http.NotFound,
+		"GET /api/v2/task-results/taskrs-ok": func(w http.ResponseWriter, _ *http.Request) {
+			jsonapi(w, map[string]any{"data": map[string]any{
+				"id": "taskrs-ok", "type": "task-results",
+				"attributes": map[string]any{"task-name": "cost-check", "status": "passed"},
+			}})
+		},
+	})
+
+	ios := iostreams.Test()
+	require.NoError(t, runStatus(context.Background(), &StatusOpts{IO: ios, Output: format.New(ios), Client: c, ID: "run-1", Details: true}))
+	assert.Contains(t, ios.Output.String(), "a manual apply is required")
+	assert.Contains(t, ios.Output.String(), "cost-check")
+	assert.Contains(t, ios.Error.String(), "could not be fetched")
+}
+
+func TestNewCmdRunStatus_OrganizationShorthand(t *testing.T) {
+	t.Parallel()
+
+	c := NewCmdRunStatus(&cmd.Invocation{IO: iostreams.Test()})
+	i := slices.IndexFunc(c.Flags.Local, func(f *cmd.Flag) bool { return f.Name == "organization" })
+	require.GreaterOrEqual(t, i, 0)
+	assert.Equal(t, "o", c.Flags.Local[i].Shorthand)
 }
