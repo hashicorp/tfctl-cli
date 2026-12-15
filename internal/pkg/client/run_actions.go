@@ -9,6 +9,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
+
+	tfe "github.com/hashicorp/go-tfe/v2"
 )
 
 // RunAction identifies a run lifecycle action endpoint under /runs/{id}/actions/{action}.
@@ -33,7 +37,11 @@ func (c *Client) ExecuteRunAction(ctx context.Context, runID string, action RunA
 		return fmt.Errorf("unsupported run action %q", action)
 	}
 
-	reqURL, err := ResolveURL(*c.BaseURL, fmt.Sprintf("/runs/%s/actions/%s", runID, action))
+	if err := validateRunID(runID); err != nil {
+		return err
+	}
+
+	reqURL, err := ResolveURL(*c.BaseURL, fmt.Sprintf("/runs/%s/actions/%s", url.PathEscape(runID), action))
 	if err != nil {
 		return fmt.Errorf("building %s URL for run %s: %w", action, runID, err)
 	}
@@ -62,9 +70,22 @@ func (c *Client) ExecuteRunAction(ctx context.Context, runID string, action RunA
 		return fmt.Errorf("failed to %s run %s: %w", action, runID, err)
 	}
 
+	// The go-tfe middleware converts error statuses to API errors. Keep the same
+	// error type for an HTTP client that does not have the middleware.
 	if resp != nil && resp.StatusCode >= http.StatusBadRequest {
-		return fmt.Errorf("failed to %s run %s: HTTP %d", action, runID, resp.StatusCode)
+		return fmt.Errorf("failed to %s run %s: %w", action, runID, &tfe.APIError{
+			StatusCode: resp.StatusCode,
+			Message:    http.StatusText(resp.StatusCode),
+		})
 	}
 
+	return nil
+}
+
+// validateRunID rejects IDs that could direct a mutation to a different endpoint.
+func validateRunID(runID string) error {
+	if strings.TrimSpace(runID) == "" || runID == "." || runID == ".." || strings.ContainsAny(runID, "/?#") {
+		return fmt.Errorf("invalid run ID %q", runID)
+	}
 	return nil
 }

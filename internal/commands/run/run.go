@@ -14,10 +14,11 @@ import (
 func NewCmdRun(inv *cmd.Invocation) *cmd.Command {
 	cmd := &cmd.Command{
 		Name:      "run",
-		ShortHelp: "Inspect and manage runs.",
+		ShortHelp: "Inspect, start, and manage Terraform runs.",
 		LongHelp: heredoc.New(inv.IO).Mustf(`
-		The {{ template "mdCodeOrBold" "%s run" }} command group lets you diagnose and start
-		Terraform runs in HCP Terraform and Terraform Enterprise.
+		The {{ template "mdCodeOrBold" "%s run" }} command group lets you inspect, start, and manage
+		Terraform runs in HCP Terraform and Terraform Enterprise. Use it to show run status and logs, and to
+		apply, cancel, discard, or wait for a run.
 		`, version.Name),
 	}
 

@@ -60,7 +60,7 @@ func TestClassifyRunStatus(t *testing.T) {
 		{"errored", true, RunFailed},
 	}
 	for _, tc := range cases {
-		assert.Equalf(t, tc.want, classifyRunStatus(tc.status, tc.confirmable),
+		assert.Equalf(t, tc.want, ClassifyRunStatus(tc.status, tc.confirmable),
 			"status=%q confirmable=%v", tc.status, tc.confirmable)
 	}
 }
@@ -156,4 +156,96 @@ func TestPollRunUntilTerminated_Timeout(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, "timed out!", context.Cause(ctx).Error())
 	assert.Equal(t, RunInProgress, outcome)
+}
+
+// runState is one polled run state.
+type runState struct {
+	status      string
+	confirmable bool
+}
+
+func runStateResponder(runID string, polls *atomic.Int32, states ...runState) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		state := states[min(int(polls.Add(1)), len(states))-1]
+		jsonapi(w, map[string]any{
+			"data": map[string]any{
+				"id": runID, "type": "runs",
+				"attributes": map[string]any{
+					"status":  state.status,
+					"actions": map[string]any{"is-confirmable": state.confirmable},
+				},
+			},
+		})
+	}
+}
+
+func TestWaitForRunWithOptions_IgnoreAwaitingConfirm(t *testing.T) {
+	t.Parallel()
+
+	for _, stale := range []runState{
+		{"planned", true},
+		{"policy_checked", true},
+		{"policy_override", false},
+		{"planned_and_saved", true},
+	} {
+		t.Run(stale.status, func(t *testing.T) {
+			t.Parallel()
+			var polls atomic.Int32
+			c := testAPI(t, runStateResponder("run-x", &polls, stale, stale, runState{"applying", false}, runState{"applied", false}))
+
+			status, outcome, err := WaitForRunWithOptions(context.Background(), c, "run-x", WaitOptions{
+				PollInterval:          time.Millisecond,
+				IgnoreAwaitingConfirm: true,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, "applied", status)
+			assert.Equal(t, RunSucceeded, outcome)
+			assert.EqualValues(t, 4, polls.Load())
+		})
+	}
+}
+
+func TestWaitForRunWithOptions_ConfirmGraceExpires(t *testing.T) {
+	t.Parallel()
+
+	for _, stale := range []runState{{"planned", true}, {"policy_override", false}} {
+		t.Run(stale.status, func(t *testing.T) {
+			t.Parallel()
+			var polls atomic.Int32
+			c := testAPI(t, runStateResponder("run-x", &polls, stale))
+
+			status, _, err := WaitForRunWithOptions(context.Background(), c, "run-x", WaitOptions{
+				PollInterval:          time.Millisecond,
+				IgnoreAwaitingConfirm: true,
+				ConfirmGraceTimeout:   20 * time.Millisecond,
+			})
+			require.ErrorContains(t, err, "still")
+			require.ErrorContains(t, err, stale.status)
+			assert.Equal(t, stale.status, status)
+			assert.Greater(t, polls.Load(), int32(1))
+		})
+	}
+}
+
+func TestWaitForRunWithOptions_GraceDoesNotLimitProgress(t *testing.T) {
+	t.Parallel()
+
+	start := time.Now()
+	c := testAPI(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		status := "applying"
+		if time.Since(start) > 60*time.Millisecond {
+			status = "applied"
+		}
+		jsonapi(w, map[string]any{"data": map[string]any{
+			"id": "run-x", "type": "runs", "attributes": map[string]any{"status": status},
+		}})
+	}))
+
+	status, _, err := WaitForRunWithOptions(context.Background(), c, "run-x", WaitOptions{
+		PollInterval:          time.Millisecond,
+		IgnoreAwaitingConfirm: true,
+		ConfirmGraceTimeout:   5 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "applied", status)
 }
