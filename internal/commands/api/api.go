@@ -59,6 +59,7 @@ type Opts struct {
 	Method        string
 	ResourceType  string
 	All           bool
+	Limit         int
 	PageSize      int
 	PageNumber    int
 
@@ -154,9 +155,16 @@ func NewCmdAPI(inv *cmd.Invocation) *cmd.Command {
 
 				{
 					Name:          "all",
-					Description:   fmt.Sprintf("Fetch all records. May be slow for large amounts of data. Limited to %d records.", MaxPaginateRecords),
+					Description:   fmt.Sprintf("Fetch all records. May be slow for large amounts of data. Limited to %d records unless --limit is set.", MaxPaginateRecords),
 					Value:         flagvalue.Simple(false, &opts.All),
 					IsBooleanFlag: true,
+				},
+				{
+					Name:         "limit",
+					DisplayValue: "COUNT",
+					Description:  fmt.Sprintf("Maximum number of records to return when --all is set (defaults to %d).", MaxPaginateRecords),
+					Value:        flagvalue.Simple(0, &opts.Limit),
+					Autocomplete: complete.PredictAnything,
 				},
 				{
 					Name:        "page-size",
@@ -560,6 +568,10 @@ func RunAPI(ctx context.Context, opts *Opts) error {
 		return nil
 	}
 
+	if opts.Limit < 0 {
+		return fmt.Errorf("--limit must be a positive integer")
+	}
+
 	// Make the request
 	response, err := opts.Client.Do(ctx, &client.Request{
 		Method:  method,
@@ -578,11 +590,20 @@ func RunAPI(ctx context.Context, opts *Opts) error {
 	}
 
 	if opts.All && response.StatusCode >= 200 && response.StatusCode < 300 {
-		response, err = paginateResponse(ctx, opts.Client, response, requestHeaders)
+		limit := opts.Limit
+		if limit == 0 {
+			limit = MaxPaginateRecords
+		}
+		var truncated bool
+		response, truncated, err = paginateResponse(ctx, opts.Client, response, requestHeaders, limit)
 		if err != nil {
 			return err
 		}
 		defer response.Body.Close()
+		if truncated {
+			fmt.Fprintf(opts.IO.Err(), "%s output truncated at %d records; use --limit to raise the limit or narrow with filters\n",
+				opts.IO.ColorScheme().WarningLabel(), limit)
+		}
 	}
 
 	if opts.Quiet && method != http.MethodGet {
@@ -748,54 +769,68 @@ func splitPair(item string, sep rune) (string, string, error) {
 	return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]), nil
 }
 
-func paginateResponse(ctx context.Context, apiClient *client.Client, initial *http.Response, headers http.Header) (*http.Response, error) {
+func paginateResponse(ctx context.Context, apiClient *client.Client, initial *http.Response, headers http.Header, limit int) (*http.Response, bool, error) {
 	initialBody, err := io.ReadAll(initial.Body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %w", err)
+		return nil, false, fmt.Errorf("failed to read response body: %w", err)
 	}
 
 	combined, nextURL, err := parsePaginationPayload(initialBody)
-	if err != nil || nextURL == nil {
+	if err != nil {
+		initial.Body = io.NopCloser(bytes.NewReader(initialBody))
+		return initial, false, err
+	}
+
+	truncated := false
+	if len(combined) > limit {
+		combined = combined[:limit]
+		truncated = true
+	} else if nextURL == nil {
 		// io.ReadAll above consumed initial.Body. There is nothing to paginate
 		// (single page, or the payload isn't a paginated collection), so restore
 		// the body for the caller to read.
 		initial.Body = io.NopCloser(bytes.NewReader(initialBody))
-		return initial, err
+		return initial, false, nil
 	}
 
-	for len(combined) < MaxPaginateRecords && nextURL != nil {
+	for len(combined) < limit && nextURL != nil {
 		resp, reqErr := apiClient.Do(ctx, &client.Request{
 			Method:  http.MethodGet,
 			URL:     nextURL,
 			Headers: headers,
 		})
 		if reqErr != nil {
-			return nil, reqErr
+			return nil, false, reqErr
 		}
 
 		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close() // Close intermediate response bodies immediately
 		if err != nil {
-			return nil, fmt.Errorf("failed to read response body: %w", err)
+			return nil, false, fmt.Errorf("failed to read response body: %w", err)
 		}
 		pageData, pageNext, pageErr := parsePaginationPayload(body)
 		if pageErr != nil {
-			return nil, pageErr
+			return nil, false, pageErr
 		}
 		combined = append(combined, pageData...)
 		nextURL = pageNext
-		if len(combined) > MaxPaginateRecords {
-			combined = combined[:MaxPaginateRecords]
+		if len(combined) > limit {
+			combined = combined[:limit]
+			truncated = true
 		}
 		initial = resp
 	}
 
+	if nextURL != nil {
+		truncated = true
+	}
+
 	merged, err := mergePaginatedBody(initialBody, combined)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	initial.Body = io.NopCloser(bytes.NewReader(merged))
-	return initial, nil
+	return initial, truncated, nil
 }
 
 func parsePaginationPayload(body []byte) ([]any, *url.URL, error) {

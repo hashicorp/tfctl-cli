@@ -511,6 +511,52 @@ func TestMergePaginatedBody_UpdatesMeta(t *testing.T) {
 	require.Nil(t, links["next"])
 }
 
+func TestRunAPI_PaginateLimitAndTruncationWarning(t *testing.T) {
+	t.Parallel()
+
+	var serverURL string
+	server, recorder := newAPITestServer(map[string]http.HandlerFunc{
+		"GET /api/v2/workspaces": func(w http.ResponseWriter, _ *http.Request) {
+			writeJSONAPIResponse(w, http.StatusOK, map[string]any{
+				"data": []any{
+					map[string]any{"id": "ws-1", "type": "workspaces", "attributes": map[string]any{"name": "alpha"}},
+					map[string]any{"id": "ws-2", "type": "workspaces", "attributes": map[string]any{"name": "beta"}},
+				},
+				"links": map[string]any{"next": serverURL + "/api/v2/workspaces?page%5Bnumber%5D=2"},
+				"meta":  map[string]any{"pagination": map[string]any{"total-count": 6}},
+			})
+		},
+		"GET /api/v2/workspaces?page%5Bnumber%5D=2": func(w http.ResponseWriter, _ *http.Request) {
+			writeJSONAPIResponse(w, http.StatusOK, map[string]any{
+				"data": []any{
+					map[string]any{"id": "ws-3", "type": "workspaces", "attributes": map[string]any{"name": "gamma"}},
+					map[string]any{"id": "ws-4", "type": "workspaces", "attributes": map[string]any{"name": "delta"}},
+				},
+				"links": map[string]any{"next": serverURL + "/api/v2/workspaces?page%5Bnumber%5D=3"},
+				"meta":  map[string]any{"pagination": map[string]any{"total-count": 6}},
+			})
+		},
+	})
+	defer server.Close()
+	serverURL = server.URL
+
+	io := iostreams.Test()
+	opts := newTestOpts(t, server.URL, io, func(opts *Opts) {
+		opts.URL = mustResolveTestURL(t, opts.Client.BaseURL.String(), "/workspaces")
+		opts.All = true
+		opts.Limit = 3
+		opts.Output.SetFormat(format.JSON)
+	})
+	require.NoError(t, RunAPI(context.Background(), opts))
+
+	require.Len(t, recorder.All(), 2)
+	var result map[string]any
+	require.NoError(t, json.Unmarshal(io.Output.Bytes(), &result))
+	data := result["data"].([]any)
+	require.Len(t, data, 3)
+	require.Contains(t, io.Error.String(), "truncated at 3 records")
+}
+
 func TestRunAPI_QuietSuppressesOutputForPOST(t *testing.T) {
 	t.Parallel()
 

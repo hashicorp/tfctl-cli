@@ -277,6 +277,7 @@ var registry = []Resource{
 		Aliases:     []string{"run"},
 		IDPrefix:    "run-",
 		PathGet:     "/runs/{id}",
+		PathList:    "/organizations/{organization_name}/runs",
 		Columns:     []string{"message", "status", "is-destroy", "has-changes"},
 		Destroyable: NotDestroyable,
 	},

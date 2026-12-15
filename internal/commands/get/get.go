@@ -77,9 +77,25 @@ func NewCmdGet(inv *cmd.Invocation) *cmd.Command {
 				},
 				{
 					Name:          "all",
-					Description:   "Paginate through all results",
+					Description:   fmt.Sprintf("Paginate through all results (limited to %d records unless --limit is set)", api.MaxPaginateRecords),
 					Value:         flagvalue.Simple(false, &opts.All),
 					IsBooleanFlag: true,
+				},
+				{
+					Name:         "limit",
+					DisplayValue: "COUNT",
+					Description:  fmt.Sprintf("Maximum number of records to return when --all is set (defaults to %d)", api.MaxPaginateRecords),
+					Value:        flagvalue.Simple(0, &opts.Limit),
+					Autocomplete: complete.PredictAnything,
+				},
+				{
+					Name:         "field",
+					Shorthand:    "f",
+					DisplayValue: "KEY=VALUE",
+					Description:  "Add a query parameter to the request URL (repeatable)",
+					Repeatable:   true,
+					Value:        flagvalue.SimpleMap(nil, &opts.Query),
+					Autocomplete: complete.PredictAnything,
 				},
 				{
 					Name:         "page-size",
@@ -113,6 +129,10 @@ func NewCmdGet(inv *cmd.Invocation) *cmd.Command {
 			{
 				Preamble: "List all workspaces (paginate through all pages)",
 				Command:  heredoc.New(inv.IO, heredoc.WithNoWrap(), heredoc.WithPreserveNewlines()).Mustf(`$ %s get workspaces --all`, version.Name),
+			},
+			{
+				Preamble: "List non-final runs across the active organization",
+				Command:  heredoc.New(inv.IO, heredoc.WithNoWrap(), heredoc.WithPreserveNewlines()).Mustf(`$ %s get runs -f 'filter[status_group]=non_final'`, version.Name),
 			},
 		},
 		RunF: func(_ *cmd.Command, args []string) error {
@@ -220,8 +240,10 @@ func executeGetRequest(ctx context.Context, opts *Opts, path string) error {
 	apiOpts.URL = resolvedURL
 	apiOpts.Method = http.MethodGet
 	apiOpts.All = opts.All
+	apiOpts.Limit = opts.Limit
 	apiOpts.PageSize = opts.PageSize
 	apiOpts.PageNumber = opts.PageNumber
+	apiOpts.Query = opts.Query
 	apiOpts.DryRun = opts.DryRun
 	apiOpts.Quiet = opts.Quiet
 
