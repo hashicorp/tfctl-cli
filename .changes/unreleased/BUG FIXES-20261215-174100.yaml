@@ -1,0 +1,6 @@
+# Copyright IBM Corp. 2026
+# SPDX-License-Identifier: MPL-2.0
+
+kind: BUG FIXES
+body: "Hardened run log fetching and output redaction: `tfctl run status` now masks secrets across messages, raw logs, diagnostics, policy evaluations, and task results; archivist log downloads drop `Authorization` headers and scrub signed URL query parameters (including self-hosted TFE `/_archivist/` and Azure Blob SAS tokens) from debug logs; and Terraform JSON-UI diagnostics parse past arbitrary preamble lengths"
+time: 2026-12-15T17:41:00.000000+01:00

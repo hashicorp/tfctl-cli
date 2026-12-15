@@ -945,9 +945,25 @@ func TestSummaryDisplayer_RedactsSecrets(t *testing.T) {
 		summary: &client.RunSummary{
 			RunID:          "run-sec",
 			Status:         "errored",
-			Message:        "Run errored",
+			Message:        "Run errored with " + awsKey,
 			RawLog:         "fetching " + secretURL + " with key " + awsKey,
 			PolicyCheckLog: "leaked " + awsKey,
+			PolicyEvaluations: []client.PolicyEvalResult{
+				{
+					PolicyKind:    "opa",
+					PolicySetName: "sec-policies",
+					Error:         "eval saw " + secretURL,
+					Outcomes: []client.PolicyOutcome{
+						{
+							PolicyName:       "no-secrets",
+							EnforcementLevel: "mandatory",
+							Status:           "failed",
+							Description:      "found " + awsKey,
+							Output:           []string{"url=" + secretURL},
+						},
+					},
+				},
+			},
 		},
 		io: io,
 	}
@@ -957,4 +973,13 @@ func TestSummaryDisplayer_RedactsSecrets(t *testing.T) {
 	assert.NotContains(t, io.Output.String(), awsKey)
 	assert.Contains(t, io.Output.String(), redact.Placeholder)
 	assert.Contains(t, io.Error.String(), "masked")
+
+	// Also verify JSON output redacts Message and PolicyEvaluations.
+	jsonIO := iostreams.Test()
+	jsonOut := format.New(jsonIO)
+	jsonOut.SetFormat(format.JSON)
+	jsonOut.SetRedactor(redact.New(redact.ModeStrict))
+	require.NoError(t, jsonOut.Display(disp))
+	assert.NotContains(t, jsonIO.Output.String(), secretURL)
+	assert.NotContains(t, jsonIO.Output.String(), awsKey)
 }

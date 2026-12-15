@@ -407,18 +407,20 @@ func TestMaskText(t *testing.T) {
 	t.Parallel()
 
 	signedURL := "https://archivist.terraform.io/v1/object/abc?X-Amz-Signature=deadbeef1234"
+	tfeArchivistURL := "https://tfe.example.internal/_archivist/v1/object/abc-123?token=secret"
+	azureSASURL := "https://storage.blob.core.windows.net/logs/plan.log?sv=2024-01-01&sig=supersecret"
 	tfToken := "abcdefgh123456.atlasv1.abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
 	awsKey := "AKIAIOSFODNN7EXAMPLE"
 
 	t.Run("strict masks signed URLs, tokens, and AWS keys", func(t *testing.T) {
 		t.Parallel()
 		r := New(ModeStrict)
-		input := "Downloading " + signedURL + "\nToken: " + tfToken + "\nKey: " + awsKey + "\nSafe line."
+		input := "Downloading " + signedURL + "\nTFE " + tfeArchivistURL + "\nAzure " + azureSASURL + "\nToken: " + tfToken + "\nKey: " + awsKey + "\nSafe line."
 		got := r.MaskText(input)
 		if got == input {
 			t.Fatal("expected MaskText to redact sensitive values")
 		}
-		for _, secret := range []string{signedURL, tfToken, awsKey} {
+		for _, secret := range []string{signedURL, tfeArchivistURL, azureSASURL, tfToken, awsKey} {
 			if contains(got, secret) {
 				t.Errorf("MaskText left secret %q unmasked in %q", secret, got)
 			}
@@ -434,10 +436,12 @@ func TestMaskText(t *testing.T) {
 	t.Run("known masks signed URLs only", func(t *testing.T) {
 		t.Parallel()
 		r := New(ModeKnown)
-		input := "URL=" + signedURL + " AWS=" + awsKey
+		input := "URL=" + signedURL + " TFE=" + tfeArchivistURL + " AZ=" + azureSASURL + " AWS=" + awsKey
 		got := r.MaskText(input)
-		if contains(got, signedURL) {
-			t.Errorf("expected signed URL masked in ModeKnown: %q", got)
+		for _, u := range []string{signedURL, tfeArchivistURL, azureSASURL} {
+			if contains(got, u) {
+				t.Errorf("expected signed URL %q masked in ModeKnown: %q", u, got)
+			}
 		}
 		if !contains(got, awsKey) {
 			t.Errorf("expected heuristic token preserved in ModeKnown: %q", got)

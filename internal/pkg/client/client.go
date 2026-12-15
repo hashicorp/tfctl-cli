@@ -265,7 +265,7 @@ func (t *loggingTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 }
 
 // sanitizeLogURL strips query strings that may carry presigned credentials
-// (e.g. X-Amz-Signature on archivist/S3 URLs) before writing debug logs.
+// (e.g. X-Amz-Signature, Azure SAS sig, or archivist tokens) before writing debug logs.
 func sanitizeLogURL(u *url.URL) string {
 	if u == nil {
 		return ""
@@ -274,7 +274,12 @@ func sanitizeLogURL(u *url.URL) string {
 		return u.String()
 	}
 	q := u.RawQuery
-	for _, marker := range []string{"Signature=", "X-Amz-Security-Token=", "token="} {
+	if strings.Contains(u.Path, "/_archivist/") {
+		copyURL := *u
+		copyURL.RawQuery = "(redacted)"
+		return copyURL.String()
+	}
+	for _, marker := range []string{"Signature=", "X-Amz-Security-Token=", "token=", "sig="} {
 		if strings.Contains(q, marker) {
 			copyURL := *u
 			copyURL.RawQuery = "(redacted)"

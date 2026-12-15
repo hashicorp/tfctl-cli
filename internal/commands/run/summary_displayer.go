@@ -42,6 +42,7 @@ func (d *summaryDisplayer) Redacted(r *redact.Redactor) format.Displayer {
 	}
 
 	copied := *d.summary
+	copied.Message = r.MaskText(copied.Message)
 	copied.RawLog = r.MaskText(copied.RawLog)
 	copied.PolicyCheckLog = r.MaskText(copied.PolicyCheckLog)
 
@@ -58,6 +59,30 @@ func (d *summaryDisplayer) Redacted(r *redact.Redactor) format.Displayer {
 			diags[i] = diag
 		}
 		copied.Diagnostics = diags
+	}
+
+	if len(copied.PolicyEvaluations) > 0 {
+		evals := make([]client.PolicyEvalResult, len(copied.PolicyEvaluations))
+		for i, eval := range copied.PolicyEvaluations {
+			eval.Error = r.MaskText(eval.Error)
+			if len(eval.Outcomes) > 0 {
+				outcomes := make([]client.PolicyOutcome, len(eval.Outcomes))
+				for j, oc := range eval.Outcomes {
+					oc.Description = r.MaskText(oc.Description)
+					if len(oc.Output) > 0 {
+						outLines := make([]string, len(oc.Output))
+						for k, line := range oc.Output {
+							outLines[k] = r.MaskText(line)
+						}
+						oc.Output = outLines
+					}
+					outcomes[j] = oc
+				}
+				eval.Outcomes = outcomes
+			}
+			evals[i] = eval
+		}
+		copied.PolicyEvaluations = evals
 	}
 
 	if len(copied.TaskResults) > 0 {

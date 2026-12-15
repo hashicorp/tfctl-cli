@@ -219,7 +219,16 @@ func isSignedURL(s string) bool {
 	if !strings.HasPrefix(s, "http://") && !strings.HasPrefix(s, "https://") {
 		return false
 	}
-	for _, marker := range []string{"X-Amz-Signature=", "X-Goog-Signature=", "&Signature=", "?Signature=", "archivist.terraform.io"} {
+	for _, marker := range []string{
+		"X-Amz-Signature=",
+		"X-Goog-Signature=",
+		"&Signature=",
+		"?Signature=",
+		"&sig=",
+		"?sig=",
+		"archivist.terraform.io",
+		"/_archivist/",
+	} {
 		if strings.Contains(s, marker) {
 			return true
 		}
