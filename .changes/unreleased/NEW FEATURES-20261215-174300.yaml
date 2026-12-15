@@ -1,0 +1,6 @@
+# Copyright IBM Corp. 2026
+# SPDX-License-Identifier: MPL-2.0
+
+kind: NEW FEATURES
+body: "Added `tfctl run apply`, `tfctl run cancel` (with `--force`), `tfctl run discard`, and `tfctl run wait` commands supporting `--comment`/`-m`, `--wait`, `--timeout`, `--dry-run`, and structured output"
+time: 2026-12-15T17:43:00.000000+01:00

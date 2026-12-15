@@ -32,7 +32,7 @@ var (
 		regexp.MustCompile("/organizations/([^/]+)"),
 
 		// Archivist Paths:
-		regexp.MustCompile("/v1/object/([a-zA-Z0-9]+)"),
+		regexp.MustCompile("/v1/object/([^/]+)"),
 
 		// Registry paths:
 		regexp.MustCompile("/v1/modules/([^/]+)/([^/]+)/([^/]+)"),

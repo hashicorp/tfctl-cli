@@ -11,32 +11,65 @@ import (
 	"net/http"
 	"slices"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/hashicorp/go-tfe/v2/api/models"
 	"github.com/microsoft/kiota-abstractions-go/serialization"
+
+	"github.com/hashicorp/tfctl-cli/internal/pkg/logging"
 )
+
+// RunActors records the users who created, confirmed, canceled, or discarded a run.
+type RunActors struct {
+	CreatedBy   string `json:"created_by,omitempty"`
+	ConfirmedBy string `json:"confirmed_by,omitempty"`
+	CanceledBy  string `json:"canceled_by,omitempty"`
+	DiscardedBy string `json:"discarded_by,omitempty"`
+}
+
+// SummaryOptions controls extra detail hydration on NewRunSummaryWithOptions.
+type SummaryOptions struct {
+	// IncludeDetails hydrates run actors (created/confirmed/canceled/discarded by)
+	// and inspects policy checks and task stages even when the run did not fail.
+	IncludeDetails bool
+}
 
 // RunSummary is the result of inspecting a Terraform Cloud run.
 type RunSummary struct {
-	RunID             string             `json:"run_id"`
-	Status            string             `json:"status"`
-	Message           string             `json:"message"`
-	Phase             string             `json:"phase,omitempty"`
-	Diagnostics       []Diagnostic       `json:"diagnostics,omitempty"`
-	RawLog            string             `json:"raw_log,omitempty"`
-	PolicyCheckLog    string             `json:"policy_check_log,omitempty"`
-	PolicyCheckScope  string             `json:"policy_check_scope,omitempty"`  // "organization" or "workspace"
-	PolicyCheckStatus string             `json:"policy_check_status,omitempty"` // "hard_failed", "soft_failed", "errored"
-	PolicyEvaluations []PolicyEvalResult `json:"policy_evaluations,omitempty"`
-	TaskResults       []TaskResult       `json:"task_results,omitempty"`
+	RunID             string       `json:"run_id"`
+	Status            string       `json:"status"`
+	Message           string       `json:"message"`
+	Phase             string       `json:"phase,omitempty"`
+	Diagnostics       []Diagnostic `json:"diagnostics,omitempty"`
+	RawLog            string       `json:"raw_log,omitempty"`
+	PolicyCheckLog    string       `json:"policy_check_log,omitempty"`
+	PolicyCheckScope  string       `json:"policy_check_scope,omitempty"`  // "organization" or "workspace"
+	PolicyCheckStatus string       `json:"policy_check_status,omitempty"` // "hard_failed", "soft_failed", "errored"
+	// PolicyChecks holds every legacy Sentinel policy check, including the
+	// passing ones. It is set only when details are requested.
+	PolicyChecks      []PolicyCheckResult `json:"policy_checks,omitempty"`
+	PolicyEvaluations []PolicyEvalResult  `json:"policy_evaluations,omitempty"`
+	TaskResults       []TaskResult        `json:"task_results,omitempty"`
+	Actors            *RunActors          `json:"actors,omitempty"`
 	// RunURL is the HCP Terraform UI URL for the run. Resolved by NewRunSummary
 	// from the run's workspace relationship; empty if it cannot be determined.
 	RunURL string `json:"run_url,omitempty"`
 	// Elapsed is the time from run creation to terminal status, derived from
 	// the run's status timestamps. Zero if timestamps are unavailable.
 	Elapsed uint64 `json:"elapsed_seconds,omitempty"`
+	// Details reports that the summary was built with
+	// SummaryOptions.IncludeDetails.
+	Details bool `json:"-"`
+	// Incomplete reports that some policy checks, policy evaluations, or task
+	// results could not be fetched. It is set only when Details is true.
+	Incomplete bool `json:"incomplete,omitempty"`
+}
+
+// PolicyCheckResult holds the outcome of a legacy Sentinel policy check.
+type PolicyCheckResult struct {
+	Scope  string `json:"scope,omitempty"` // "organization" or "workspace"
+	Status string `json:"status"`
+	Log    string `json:"log,omitempty"`
 }
 
 // PolicyEvalResult holds the outcome of a policy evaluation (OPA/Sentinel via task stages).
@@ -121,6 +154,12 @@ var statusesThatMayRequireConfirmation = []models.Runs_attributes_status{
 // it probes policy checks and run task stages for failures. All failures are surfaced
 // in the RunSummary result.
 func NewRunSummary(ctx context.Context, c *Client, runID string) (*RunSummary, error) {
+	return NewRunSummaryWithOptions(ctx, c, runID, SummaryOptions{})
+}
+
+// NewRunSummaryWithOptions fetches a run summary with optional extra detail
+// hydration (run actors plus policy checks and run tasks across all statuses).
+func NewRunSummaryWithOptions(ctx context.Context, c *Client, runID string, opts SummaryOptions) (*RunSummary, error) {
 	run, err := c.TFE.API.Runs().ById(runID).Get(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("fetching run %s: %w", runID, err)
@@ -139,20 +178,53 @@ func NewRunSummary(ctx context.Context, c *Client, runID string) (*RunSummary, e
 		}
 	}
 
-	result, err := buildRunSummary(ctx, c, runID, *status, confirmable)
+	result, err := buildRunSummary(ctx, c, runID, run.GetData(), *status, confirmable, opts.IncludeDetails)
 	if err != nil {
 		return nil, err
 	}
 
 	result.Elapsed = uint64(elapsedFromTimestamps(attrs.GetCreatedAt(), attrs.GetStatusTimestamps(), *status).Seconds())
 	result.RunURL = c.resolveRunURL(ctx, run.GetData().GetRelationships(), runID)
+
+	if opts.IncludeDetails {
+		result.Actors = c.fetchRunActors(ctx, runID)
+		c.hydrateChecks(ctx, runID, result)
+	}
+
 	return result, nil
 }
 
+// hydrateChecks replaces the checks that the base summary loaded, which are only
+// the first failure, with the checks of the whole run.
+func (c *Client) hydrateChecks(ctx context.Context, runID string, result *RunSummary) {
+	logger := logging.FromContext(ctx)
+
+	// The calls below repeat every lookup that can have failed for the base
+	// summary, so only their result matters.
+	result.Incomplete = false
+
+	if err := populateAllTaskStages(ctx, c, runID, result); err != nil {
+		logger.Debug("failed to hydrate task stages for run details", "run_id", runID, "error", err)
+		result.Incomplete = true
+	}
+	if err := populateAllPolicyChecks(ctx, c, runID, result); err != nil {
+		logger.Debug("failed to hydrate policy checks for run details", "run_id", runID, "error", err)
+		result.Incomplete = true
+	}
+}
+
 // RunAppURL returns the HCP Terraform UI URL for a run. It is the single source
-// of the URL format shared by `run status` and `run start --wait`.
+// of the URL format shared by `run status` and `run start --wait`. It returns ""
+// when the client has no base URL.
 func (c *Client) RunAppURL(org, workspaceName, runID string) string {
-	return fmt.Sprintf("https://%s/app/%s/workspaces/%s/runs/%s", c.BaseURL.Host, org, workspaceName, runID)
+	if c == nil || c.BaseURL == nil {
+		return ""
+	}
+	scheme := "https"
+	if c.BaseURL.Scheme != "" {
+		scheme = c.BaseURL.Scheme
+	}
+	return fmt.Sprintf("%s://%s/app/%s/workspaces/%s/runs/%s", scheme, c.BaseURL.Host, org, workspaceName, runID)
 }
 
 // resolveRunURL best-effort builds the run's UI URL by resolving its workspace
@@ -170,6 +242,7 @@ func (c *Client) resolveRunURL(ctx context.Context, rel models.Runs_relationship
 
 	resp, err := c.TFE.API.Workspaces().ByWorkspace_id(wsID).Get(ctx, nil)
 	if err != nil {
+		logging.FromContext(ctx).Debug("failed to resolve workspace for run URL", "workspace_id", wsID, "run_id", runID, "error", err)
 		return ""
 	}
 	ws, ok := resp.GetData().(*models.Workspaces)
@@ -230,10 +303,11 @@ func elapsedFromTimestamps(createdAt *time.Time, ts models.Runs_attributes_statu
 	return d.Round(time.Second)
 }
 
-func buildRunSummary(ctx context.Context, c *Client, runID string, status models.Runs_attributes_status, confirmable bool) (*RunSummary, error) {
+func buildRunSummary(ctx context.Context, c *Client, runID string, runData models.Runsable, status models.Runs_attributes_status, confirmable, details bool) (*RunSummary, error) {
 	result := &RunSummary{
-		RunID:  runID,
-		Status: status.String(),
+		RunID:   runID,
+		Status:  status.String(),
+		Details: details,
 	}
 
 	switch status {
@@ -272,7 +346,7 @@ func buildRunSummary(ctx context.Context, c *Client, runID string, status models
 
 	case models.ERRORED_RUNS_ATTRIBUTES_STATUS:
 		result.Message = "Run errored"
-		if err := populateErroredSummary(ctx, c, runID, result); err != nil {
+		if err := populateErroredSummary(ctx, c, runID, runData, result); err != nil {
 			return nil, err
 		}
 
@@ -296,14 +370,14 @@ func populatePolicySummary(ctx context.Context, c *Client, runID string, result 
 	if err := populatePolicyCheckSummary(ctx, c, runID, result); err != nil {
 		return err
 	}
-	if result.PolicyCheckLog != "" {
+	if result.PolicyCheckLog != "" || result.Incomplete {
 		return nil
 	}
 
 	return populateTaskStageSummary(ctx, c, runID, result)
 }
 
-func populateErroredSummary(ctx context.Context, c *Client, runID string, result *RunSummary) error {
+func populateErroredSummary(ctx context.Context, c *Client, runID string, runData models.Runsable, result *RunSummary) error {
 	plan, err := c.TFE.API.Runs().ById(runID).Plan().Get(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("fetching plan for run %s: %w", runID, err)
@@ -316,14 +390,14 @@ func populateErroredSummary(ctx context.Context, c *Client, runID string, result
 		if logURL == nil {
 			return fmt.Errorf("plan for run %s has no log URL", runID)
 		}
-		return populateLogDiagnostics(result, *logURL)
+		return populateLogDiagnostics(ctx, c, result, *logURL)
 	}
 
 	// Check legacy policy checks.
 	if err := populatePolicyCheckSummary(ctx, c, runID, result); err != nil {
 		return err
 	}
-	if result.PolicyCheckLog != "" {
+	if result.PolicyCheckLog != "" || result.Incomplete {
 		return nil
 	}
 
@@ -331,17 +405,20 @@ func populateErroredSummary(ctx context.Context, c *Client, runID string, result
 	if err := populateTaskStageSummary(ctx, c, runID, result); err != nil {
 		return err
 	}
-	if len(result.PolicyEvaluations) > 0 || len(result.TaskResults) > 0 {
+	if len(result.PolicyEvaluations) > 0 || len(result.TaskResults) > 0 || result.Incomplete {
 		return nil
 	}
 
 	result.Phase = "apply"
-	runData, err := c.TFE.API.Runs().ById(runID).Get(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("fetching run %s: %w", runID, err)
+	if runData == nil {
+		fetched, err := c.TFE.API.Runs().ById(runID).Get(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("fetching run %s: %w", runID, err)
+		}
+		runData = fetched.GetData()
 	}
 
-	relationships := runData.GetData().GetRelationships()
+	relationships := runData.GetRelationships()
 	if relationships == nil {
 		return fmt.Errorf("run %s has no relationships", runID)
 	}
@@ -361,7 +438,7 @@ func populateErroredSummary(ctx context.Context, c *Client, runID string, result
 	if logURL == nil {
 		return fmt.Errorf("apply %s has no log URL", applyID)
 	}
-	return populateLogDiagnostics(result, *logURL)
+	return populateLogDiagnostics(ctx, c, result, *logURL)
 }
 
 // populatePolicyCheckSummary handles the legacy Sentinel policy check path.
@@ -403,7 +480,8 @@ func populatePolicyCheckSummary(ctx context.Context, c *Client, runID string, re
 
 		content, err := c.TFE.API.PolicyChecks().ById(*pcID).Output().Get(ctx, nil)
 		if err != nil {
-			return fmt.Errorf("fetching policy check output for %s: %w", *pcID, err)
+			err = fmt.Errorf("fetching policy check output for %s: %w", *pcID, err)
+			return result.tolerateItemError(ctx, err)
 		}
 
 		result.PolicyCheckLog = string(content)
@@ -411,6 +489,16 @@ func populatePolicyCheckSummary(ctx context.Context, c *Client, runID string, re
 	}
 
 	return nil
+}
+
+// policyCheckStatusesWithOutput are the statuses of policy checks that ran and
+// thus have an output log.
+var policyCheckStatusesWithOutput = []models.PolicyChecks_attributes_status{
+	models.PASSED_POLICYCHECKS_ATTRIBUTES_STATUS,
+	models.SOFT_FAILED_POLICYCHECKS_ATTRIBUTES_STATUS,
+	models.HARD_FAILED_POLICYCHECKS_ATTRIBUTES_STATUS,
+	models.OVERRIDDEN_POLICYCHECKS_ATTRIBUTES_STATUS,
+	models.ERRORED_POLICYCHECKS_ATTRIBUTES_STATUS,
 }
 
 // stageOrder defines the lifecycle order for task stages.
@@ -436,21 +524,7 @@ func populateTaskStageSummary(ctx context.Context, c *Client, runID string, resu
 		return nil
 	}
 
-	// Sort stages by lifecycle order.
-	sort.Slice(stages, func(i, j int) bool {
-		oi, oj := 99, 99
-		if si := stages[i].GetAttributes().GetStage(); si != nil {
-			if o, ok := stageOrder[*si]; ok {
-				oi = o
-			}
-		}
-		if sj := stages[j].GetAttributes().GetStage(); sj != nil {
-			if o, ok := stageOrder[*sj]; ok {
-				oj = o
-			}
-		}
-		return oi < oj
-	})
+	sortStages(stages)
 
 	for _, ts := range stages {
 		status := ts.GetAttributes().GetStatus()
@@ -471,46 +545,8 @@ func populateTaskStageSummary(ctx context.Context, c *Client, runID string, resu
 			result.Phase = *stage
 		}
 
-		// Fetch policy evaluations.
-		if peRel := ts.GetRelationships().GetPolicyEvaluations(); peRel != nil {
-			for _, pe := range peRel.GetData() {
-				peID := pe.GetId()
-				if peID == nil || *peID == "" {
-					continue
-				}
-
-				// Fetch the policy evaluation to get its kind.
-				policyKind := ""
-				peResp, err := c.TFE.API.PolicyEvaluations().ByPolicy_evaluation_id(*peID).Get(ctx, nil)
-				if err == nil && peResp.GetData() != nil && peResp.GetData().GetAttributes() != nil {
-					if k := peResp.GetData().GetAttributes().GetPolicyKind(); k != nil {
-						policyKind = k.String()
-					}
-				}
-
-				evals, err := fetchPolicySetOutcomes(ctx, c, *peID, policyKind)
-				if err != nil {
-					return err
-				}
-				result.PolicyEvaluations = append(result.PolicyEvaluations, evals...)
-			}
-		}
-
-		// Fetch task results.
-		if trRel := ts.GetRelationships().GetTaskResults(); trRel != nil {
-			for _, tr := range trRel.GetData() {
-				trID := tr.GetId()
-				if trID == nil || *trID == "" {
-					continue
-				}
-				taskResult, err := fetchTaskResult(ctx, c, *trID)
-				if err != nil {
-					return err
-				}
-				if taskResult != nil {
-					result.TaskResults = append(result.TaskResults, *taskResult)
-				}
-			}
+		if err := populateStage(ctx, c, ts, result); err != nil {
+			return err
 		}
 
 		// Stop after the first failed stage in lifecycle order.
@@ -518,6 +554,95 @@ func populateTaskStageSummary(ctx context.Context, c *Client, runID string, resu
 	}
 
 	return nil
+}
+
+// sortStages sorts task stages by lifecycle order.
+func sortStages(stages []models.TaskStagesable) {
+	order := func(ts models.TaskStagesable) int {
+		if stage := ts.GetAttributes().GetStage(); stage != nil {
+			if o, ok := stageOrder[*stage]; ok {
+				return o
+			}
+		}
+		return 99
+	}
+	sort.SliceStable(stages, func(i, j int) bool { return order(stages[i]) < order(stages[j]) })
+}
+
+// tolerateItemError handles a failed lookup of one check. Without details the
+// error is fatal. With details, the other checks are still useful, so it logs
+// the error and marks the summary as incomplete.
+func (s *RunSummary) tolerateItemError(ctx context.Context, err error) error {
+	if !s.Details || ctx.Err() != nil {
+		return err
+	}
+	logging.FromContext(ctx).Debug("skipping a check that could not be fetched", "run_id", s.RunID, "error", err)
+	s.Incomplete = true
+	return nil
+}
+
+// populateStage appends the policy evaluations and the task results of one task
+// stage to the result.
+func populateStage(ctx context.Context, c *Client, ts models.TaskStagesable, result *RunSummary) error {
+	rels := ts.GetRelationships()
+	if rels == nil {
+		return nil
+	}
+
+	if peRel := rels.GetPolicyEvaluations(); peRel != nil {
+		for _, pe := range peRel.GetData() {
+			peID := pe.GetId()
+			if peID == nil || *peID == "" {
+				continue
+			}
+			evals, err := fetchPolicySetOutcomes(ctx, c, *peID, fetchPolicyKind(ctx, c, *peID))
+			if err != nil {
+				if err := result.tolerateItemError(ctx, err); err != nil {
+					return err
+				}
+				continue
+			}
+			result.PolicyEvaluations = append(result.PolicyEvaluations, evals...)
+		}
+	}
+
+	if trRel := rels.GetTaskResults(); trRel != nil {
+		for _, tr := range trRel.GetData() {
+			trID := tr.GetId()
+			if trID == nil || *trID == "" {
+				continue
+			}
+			taskResult, err := fetchTaskResult(ctx, c, *trID)
+			if err != nil {
+				if err := result.tolerateItemError(ctx, err); err != nil {
+					return err
+				}
+				continue
+			}
+			if taskResult != nil {
+				result.TaskResults = append(result.TaskResults, *taskResult)
+			}
+		}
+	}
+
+	return nil
+}
+
+// fetchPolicyKind returns the kind of a policy evaluation, or "" if it cannot be
+// determined. The kind is only a label, so a failed lookup is not an error.
+func fetchPolicyKind(ctx context.Context, c *Client, peID string) string {
+	resp, err := c.TFE.API.PolicyEvaluations().ByPolicy_evaluation_id(peID).Get(ctx, nil)
+	if err != nil {
+		logging.FromContext(ctx).Debug("failed to fetch policy evaluation kind", "policy_evaluation_id", peID, "error", err)
+		return ""
+	}
+	if resp.GetData() == nil || resp.GetData().GetAttributes() == nil {
+		return ""
+	}
+	if kind := resp.GetData().GetAttributes().GetPolicyKind(); kind != nil {
+		return kind.String()
+	}
+	return ""
 }
 
 // fetchPolicySetOutcomes fetches policy set outcomes for a policy evaluation
@@ -631,83 +756,182 @@ func fetchTaskResult(ctx context.Context, c *Client, trID string) (*TaskResult, 
 	return tr, nil
 }
 
-func populateLogDiagnostics(result *RunSummary, logURL string) error {
-	logContent, err := FetchLog(logURL)
+func populateLogDiagnostics(ctx context.Context, c *Client, result *RunSummary, logURL string) error {
+	logContent, err := c.FetchLog(ctx, logURL)
 	if err != nil {
 		return err
 	}
 
-	diags := ParseDiagnostics(logContent)
-	if len(diags) > 0 {
-		result.Diagnostics = diags
-	} else {
-		result.RawLog = logContent
+	result.Diagnostics = ParseDiagnostics(logContent)
+	// A warning does not explain a failure. Keep the log unless a structured
+	// error diagnostic does.
+	if !slices.ContainsFunc(result.Diagnostics, func(d Diagnostic) bool { return d.Severity == "error" }) {
+		result.RawLog = FormatLog(logContent)
 	}
 	return nil
 }
 
-// FetchLog fetches the raw log content from an archivist log-read-url.
-// The URL is self-authenticating so no additional auth headers are needed.
-func FetchLog(logURL string) (string, error) {
-	resp, err := http.Get(logURL) //nolint:gosec
+// fetchRunActors best-effort resolves the users associated with run lifecycle
+// actions. Only created_by can be side-loaded, so the other users are looked up
+// by the ID in the run relationships.
+func (c *Client) fetchRunActors(ctx context.Context, runID string) *RunActors {
+	reqURL, err := ResolveURL(*c.BaseURL, fmt.Sprintf("/runs/%s?include=created_by", runID))
 	if err != nil {
-		return "", fmt.Errorf("fetching log: %w", err)
+		logging.FromContext(ctx).Debug("failed to build run actors URL", "run_id", runID, "error", err)
+		return nil
 	}
-	defer resp.Body.Close()
 
+	resp, err := c.Do(ctx, &Request{
+		Method: http.MethodGet,
+		URL:    reqURL,
+	})
+	if resp != nil && resp.Body != nil {
+		defer resp.Body.Close()
+	}
+	if err != nil {
+		logging.FromContext(ctx).Debug("failed to fetch run actors", "run_id", runID, "error", err)
+		return nil
+	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("fetching log: HTTP %d", resp.StatusCode)
+		logging.FromContext(ctx).Debug("failed to fetch run actors", "run_id", runID, "status", resp.StatusCode)
+		return nil
 	}
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", fmt.Errorf("reading log body: %w", err)
+		logging.FromContext(ctx).Debug("failed to read run actors", "run_id", runID, "error", err)
+		return nil
 	}
 
-	return string(body), nil
+	var doc struct {
+		Data struct {
+			Relationships map[string]struct {
+				Data *struct {
+					ID   string `json:"id"`
+					Type string `json:"type"`
+				} `json:"data"`
+			} `json:"relationships"`
+		} `json:"data"`
+		Included []struct {
+			ID         string `json:"id"`
+			Type       string `json:"type"`
+			Attributes struct {
+				Username string `json:"username"`
+			} `json:"attributes"`
+		} `json:"included"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		logging.FromContext(ctx).Debug("failed to parse run actors", "run_id", runID, "error", err)
+		return nil
+	}
+
+	users := make(map[string]string, len(doc.Included))
+	for _, inc := range doc.Included {
+		if inc.ID != "" && inc.Attributes.Username != "" {
+			users[inc.ID] = inc.Attributes.Username
+		}
+	}
+
+	resolveRel := func(name string) string {
+		rel, ok := doc.Data.Relationships[name]
+		if !ok || rel.Data == nil || rel.Data.ID == "" {
+			return ""
+		}
+		username, ok := users[rel.Data.ID]
+		if !ok {
+			username = c.fetchUsername(ctx, rel.Data.ID)
+			users[rel.Data.ID] = username
+		}
+		return username
+	}
+
+	actors := &RunActors{
+		CreatedBy:   resolveRel("created-by"),
+		ConfirmedBy: resolveRel("confirmed-by"),
+		CanceledBy:  resolveRel("canceled-by"),
+		DiscardedBy: resolveRel("discarded-by"),
+	}
+	if actors.CreatedBy == "" && actors.ConfirmedBy == "" && actors.CanceledBy == "" && actors.DiscardedBy == "" {
+		return nil
+	}
+	return actors
 }
 
-// ParseDiagnostics attempts to extract diagnostics from log output.
-// It detects structured logs (JSON lines after the first 3 lines) and parses them.
-func ParseDiagnostics(logContent string) []Diagnostic {
-	lines := strings.Split(strings.TrimSpace(logContent), "\n")
-	if len(lines) <= 3 {
-		return nil
+// fetchUsername returns the username of a user, or the user ID if the lookup
+// fails.
+func (c *Client) fetchUsername(ctx context.Context, userID string) string {
+	resp, err := c.TFE.API.Users().ByUser_id(userID).Get(ctx, nil)
+	if err != nil {
+		logging.FromContext(ctx).Debug("failed to look up run actor", "user_id", userID, "error", err)
+		return userID
+	}
+	if resp.GetData() == nil || resp.GetData().GetAttributes() == nil {
+		return userID
+	}
+	if username := resp.GetData().GetAttributes().GetUsername(); username != nil && *username != "" {
+		return *username
+	}
+	return userID
+}
+
+// populateAllTaskStages replaces the policy evaluations and the task results with
+// those of all task stages, regardless of whether a stage failed. The result is
+// not changed if the stages cannot be listed.
+func populateAllTaskStages(ctx context.Context, c *Client, runID string, result *RunSummary) error {
+	resp, err := c.TFE.API.Runs().ById(runID).TaskStages().Get(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("fetching task stages for run %s: %w", runID, err)
 	}
 
-	structured := false
-	for _, line := range lines[3:] {
-		line = strings.TrimSpace(line)
-		if line == "" {
+	stages := resp.GetData()
+	sortStages(stages)
+
+	result.PolicyEvaluations, result.TaskResults = nil, nil
+	for _, ts := range stages {
+		if err := populateStage(ctx, c, ts, result); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// populateAllPolicyChecks loads every legacy Sentinel policy check, regardless
+// of its status.
+func populateAllPolicyChecks(ctx context.Context, c *Client, runID string, result *RunSummary) error {
+	resp, err := c.TFE.API.Runs().ById(runID).PolicyChecks().Get(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("fetching policy checks for run %s: %w", runID, err)
+	}
+
+	for _, pc := range resp.GetData() {
+		attrs := pc.GetAttributes()
+		if attrs == nil || attrs.GetStatus() == nil {
 			continue
 		}
-		if json.Valid([]byte(line)) {
-			structured = true
-			break
+
+		check := PolicyCheckResult{Status: attrs.GetStatus().String()}
+		if scope := attrs.GetScope(); scope != nil {
+			check.Scope = *scope
 		}
-		break
+
+		switch {
+		case result.PolicyCheckLog != "" && check.Status == result.PolicyCheckStatus && check.Scope == result.PolicyCheckScope:
+			// The base summary already has the log of the failed check.
+			check.Log = result.PolicyCheckLog
+		case pc.GetId() != nil && slices.Contains(policyCheckStatusesWithOutput, *attrs.GetStatus()):
+			content, err := c.TFE.API.PolicyChecks().ById(*pc.GetId()).Output().Get(ctx, nil)
+			if err != nil {
+				err = fmt.Errorf("fetching policy check output for %s: %w", *pc.GetId(), err)
+				if err := result.tolerateItemError(ctx, err); err != nil {
+					return err
+				}
+			}
+			check.Log = string(content)
+		}
+
+		result.PolicyChecks = append(result.PolicyChecks, check)
 	}
 
-	if !structured {
-		return nil
-	}
-
-	var diags []Diagnostic
-	for _, line := range lines[3:] {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-
-		var entry jsonLog
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
-			continue
-		}
-
-		if entry.Type == "diagnostic" && entry.Diagnostic != nil {
-			diags = append(diags, *entry.Diagnostic)
-		}
-	}
-
-	return diags
+	return nil
 }

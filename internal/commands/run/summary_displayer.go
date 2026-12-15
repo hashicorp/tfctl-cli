@@ -13,6 +13,7 @@ import (
 	"github.com/hashicorp/tfctl-cli/internal/pkg/client"
 	"github.com/hashicorp/tfctl-cli/internal/pkg/format"
 	"github.com/hashicorp/tfctl-cli/internal/pkg/iostreams"
+	"github.com/hashicorp/tfctl-cli/internal/pkg/redact"
 )
 
 // summaryDisplayer implements format.Displayer and format.StringPayload.
@@ -24,6 +25,7 @@ type summaryDisplayer struct {
 var (
 	_ format.Displayer     = (*summaryDisplayer)(nil)
 	_ format.StringPayload = (*summaryDisplayer)(nil)
+	_ format.Redactable    = (*summaryDisplayer)(nil)
 )
 
 func (d *summaryDisplayer) DefaultFormat() format.Format { return format.Pretty }
@@ -32,39 +34,141 @@ func (d *summaryDisplayer) FieldTemplates() []format.Field {
 	return nil
 }
 
+// Redacted returns a copy of the displayer whose run summary text fields have
+// been masked for sensitive values.
+func (d *summaryDisplayer) Redacted(r *redact.Redactor) format.Displayer {
+	if !r.Enabled() || d.summary == nil {
+		return d
+	}
+
+	copied := *d.summary
+	copied.Message = r.MaskText(copied.Message)
+	copied.RawLog = r.MaskText(copied.RawLog)
+	copied.PolicyCheckLog = r.MaskText(copied.PolicyCheckLog)
+
+	if len(copied.PolicyChecks) > 0 {
+		checks := make([]client.PolicyCheckResult, len(copied.PolicyChecks))
+		for i, check := range copied.PolicyChecks {
+			check.Log = r.MaskText(check.Log)
+			checks[i] = check
+		}
+		copied.PolicyChecks = checks
+	}
+
+	if len(copied.Diagnostics) > 0 {
+		diags := make([]client.Diagnostic, len(copied.Diagnostics))
+		for i, diag := range copied.Diagnostics {
+			diag.Summary = r.MaskText(diag.Summary)
+			diag.Detail = r.MaskText(diag.Detail)
+			diag.Address = r.MaskText(diag.Address)
+			if diag.Range != nil {
+				rng := *diag.Range
+				rng.Filename = r.MaskText(rng.Filename)
+				diag.Range = &rng
+			}
+			if diag.Snippet != nil {
+				snip := *diag.Snippet
+				snip.Code = r.MaskText(snip.Code)
+				if snip.Context != nil {
+					snippetContext := r.MaskText(*snip.Context)
+					snip.Context = &snippetContext
+				}
+				diag.Snippet = &snip
+			}
+			diags[i] = diag
+		}
+		copied.Diagnostics = diags
+	}
+
+	if len(copied.PolicyEvaluations) > 0 {
+		evals := make([]client.PolicyEvalResult, len(copied.PolicyEvaluations))
+		for i, eval := range copied.PolicyEvaluations {
+			eval.PolicySetName = r.MaskText(eval.PolicySetName)
+			eval.Error = r.MaskText(eval.Error)
+			if len(eval.Outcomes) > 0 {
+				outcomes := make([]client.PolicyOutcome, len(eval.Outcomes))
+				for j, oc := range eval.Outcomes {
+					oc.PolicyName = r.MaskText(oc.PolicyName)
+					oc.Description = r.MaskText(oc.Description)
+					if len(oc.Output) > 0 {
+						// Mask the lines as one text, because a private key
+						// block can span several elements.
+						oc.Output = strings.Split(r.MaskText(strings.Join(oc.Output, "\n")), "\n")
+					}
+					outcomes[j] = oc
+				}
+				eval.Outcomes = outcomes
+			}
+			evals[i] = eval
+		}
+		copied.PolicyEvaluations = evals
+	}
+
+	if len(copied.TaskResults) > 0 {
+		tasks := make([]client.TaskResult, len(copied.TaskResults))
+		for i, tr := range copied.TaskResults {
+			tr.TaskName = r.MaskText(tr.TaskName)
+			tr.Message = r.MaskText(tr.Message)
+			tr.URL = r.MaskText(tr.URL)
+			tasks[i] = tr
+		}
+		copied.TaskResults = tasks
+	}
+
+	return &summaryDisplayer{summary: &copied, io: d.io}
+}
+
 // StringPayload returns pre-formatted output tailored to the given format.
 func (d *summaryDisplayer) StringPayload(f format.Format) string {
-	multipleFailures := make([]string, 0, 1)
+	sections := make([]string, 0, 1)
 
-	if len(d.summary.Diagnostics) > 0 {
-		multipleFailures = append(multipleFailures, d.formatDiagnostics(f))
+	// With details, passing checks are also sections, so the status message and
+	// the raw log must not depend on the absence of other sections.
+	if d.summary.Details && d.summary.Message != "" {
+		sections = append(sections, d.summary.Message)
 	}
-	if d.summary.PolicyCheckLog != "" {
-		multipleFailures = append(multipleFailures, d.formatPolicyChecks(f))
+	if len(d.summary.Diagnostics) > 0 {
+		sections = append(sections, d.formatDiagnostics(f))
+	}
+	// A raw log next to diagnostics means that none of them is an error, so the
+	// cause of the failure is only in the log.
+	if d.summary.RawLog != "" && (d.summary.Details || len(d.summary.Diagnostics) > 0) {
+		sections = append(sections, d.formatRawLog(f))
+	}
+	if len(d.summary.PolicyChecks) > 0 {
+		for _, check := range d.summary.PolicyChecks {
+			sections = append(sections, d.formatPolicyCheck(f, check))
+		}
+	} else if d.summary.PolicyCheckLog != "" {
+		sections = append(sections, d.formatPolicyCheck(f, client.PolicyCheckResult{
+			Scope:  d.summary.PolicyCheckScope,
+			Status: d.summary.PolicyCheckStatus,
+			Log:    d.summary.PolicyCheckLog,
+		}))
 	}
 	if len(d.summary.PolicyEvaluations) > 0 {
-		multipleFailures = append(multipleFailures, d.formatPolicyEvaluations(f))
+		sections = append(sections, d.formatPolicyEvaluations(f))
 	}
 	if len(d.summary.TaskResults) > 0 {
-		multipleFailures = append(multipleFailures, d.formatTaskResults(f))
+		sections = append(sections, d.formatTaskResults(f))
 	}
 
 	var body string
-	if len(multipleFailures) == 0 {
+	if len(sections) == 0 {
 		if d.summary.RawLog != "" {
-			if f == format.Markdown {
-				body = stripANSI(d.summary.RawLog)
-			} else {
-				body = d.summary.RawLog
-			}
+			body = d.formatRawLog(f)
 		} else {
 			body = d.summary.Message
 		}
 	} else if f == format.Markdown {
-		body = strings.Join(multipleFailures, "\n\n---\n\n")
+		body = strings.Join(sections, "\n\n---\n\n")
 	} else {
 		cs := d.io.ColorScheme()
-		body = strings.Join(multipleFailures, cs.String("\n――――――――――――\n\n").Color(cs.Gray()).Faint().String())
+		body = strings.Join(sections, cs.String("\n――――――――――――\n\n").Color(cs.Gray()).Faint().String())
+	}
+
+	if actors := d.formatActors(f); actors != "" {
+		body = body + "\n" + actors
 	}
 
 	footer := d.formatFooter(f)
@@ -72,6 +176,37 @@ func (d *summaryDisplayer) StringPayload(f format.Format) string {
 		return body
 	}
 	return body + "\n" + footer
+}
+
+// formatRawLog returns the run log, without ANSI codes when the format is Markdown.
+func (d *summaryDisplayer) formatRawLog(f format.Format) string {
+	if f == format.Markdown {
+		return stripANSI(d.summary.RawLog)
+	}
+	return d.summary.RawLog
+}
+
+func (d *summaryDisplayer) formatActors(f format.Format) string {
+	a := d.summary.Actors
+	if a == nil {
+		return ""
+	}
+	var lines []string
+	add := func(label, val string) {
+		if val == "" {
+			return
+		}
+		if f == format.Markdown {
+			lines = append(lines, fmt.Sprintf("**%s:** %s", label, val))
+		} else {
+			lines = append(lines, fmt.Sprintf("%s: %s", label, val))
+		}
+	}
+	add("Created by", a.CreatedBy)
+	add("Confirmed by", a.ConfirmedBy)
+	add("Canceled by", a.CanceledBy)
+	add("Discarded by", a.DiscardedBy)
+	return strings.Join(lines, "\n")
 }
 
 // formatFooter renders the elapsed time, call-to-action, and run URL when present.
@@ -111,12 +246,12 @@ func (d *summaryDisplayer) formatDiagnostics(f format.Format) string {
 	}
 }
 
-func (d *summaryDisplayer) formatPolicyChecks(f format.Format) string {
+func (d *summaryDisplayer) formatPolicyCheck(f format.Format, check client.PolicyCheckResult) string {
 	switch f {
 	case format.Markdown:
-		return d.formatPolicyCheckLogMarkdown()
+		return formatPolicyCheckMarkdown(check)
 	default:
-		return d.formatPolicyCheckLogPretty()
+		return d.formatPolicyCheckPretty(check)
 	}
 }
 
@@ -239,51 +374,58 @@ func cleanPolicyCheckLog(log string) string {
 	return policySetHeaderRe.ReplaceAllString(log, "")
 }
 
-func (d *summaryDisplayer) formatPolicyCheckLogPretty() string {
+func (d *summaryDisplayer) formatPolicyCheckPretty(check client.PolicyCheckResult) string {
 	cs := d.io.ColorScheme()
 	var out strings.Builder
 
-	header := policyScopeLabel(d.summary.PolicyCheckScope)
+	header := policyScopeLabel(check.Scope)
 	out.WriteString(cs.String(header + ":").Bold().String())
 	out.WriteString("\n\n")
-	out.WriteString(cleanPolicyCheckLog(d.summary.PolicyCheckLog))
+	if check.Log != "" {
+		out.WriteString(cleanPolicyCheckLog(check.Log))
+		if check.Status != "" {
+			out.WriteString("\n")
+		}
+	}
 
 	// Add status footer.
-	switch d.summary.PolicyCheckStatus {
-	case "hard_failed":
-		out.WriteString("\n")
-		out.WriteString(cs.String(header + " hard failed.").Color(cs.Red()).String())
-		out.WriteString("\n")
-	case "soft_failed":
-		out.WriteString("\n")
-		out.WriteString(cs.String(header + " soft failed.").Color(cs.Orange()).String())
-		out.WriteString("\n")
-	case "errored":
-		out.WriteString("\n")
-		out.WriteString(cs.String(header + " errored.").Color(cs.Red()).String())
+	if check.Status != "" {
+		status := cs.String(policyCheckStatusLine(header, check.Status))
+		switch check.Status {
+		case "passed":
+			status = status.Color(cs.Green())
+		case "hard_failed", "errored":
+			status = status.Color(cs.Red())
+		case "soft_failed":
+			status = status.Color(cs.Orange())
+		}
+		out.WriteString(status.String())
 		out.WriteString("\n")
 	}
 
 	return out.String()
 }
 
-func (d *summaryDisplayer) formatPolicyCheckLogMarkdown() string {
+func formatPolicyCheckMarkdown(check client.PolicyCheckResult) string {
 	var out strings.Builder
 
-	header := policyScopeLabel(d.summary.PolicyCheckScope)
+	header := policyScopeLabel(check.Scope)
 	fmt.Fprintf(&out, "## %s\n\n", header)
-	fmt.Fprintf(&out, "```\n%s\n```\n", stripANSI(cleanPolicyCheckLog(d.summary.PolicyCheckLog)))
-
-	switch d.summary.PolicyCheckStatus {
-	case "hard_failed":
-		fmt.Fprintf(&out, "\n**%s hard failed.**\n", header)
-	case "soft_failed":
-		fmt.Fprintf(&out, "\n**%s soft failed.**\n", header)
-	case "errored":
-		fmt.Fprintf(&out, "\n**%s errored.**\n", header)
+	if check.Log != "" {
+		fmt.Fprintf(&out, "```\n%s\n```\n", stripANSI(cleanPolicyCheckLog(check.Log)))
+		if check.Status != "" {
+			out.WriteString("\n")
+		}
+	}
+	if check.Status != "" {
+		fmt.Fprintf(&out, "**%s**\n", policyCheckStatusLine(header, check.Status))
 	}
 
 	return out.String()
+}
+
+func policyCheckStatusLine(header, status string) string {
+	return header + " " + strings.ReplaceAll(status, "_", " ") + "."
 }
 
 func policyKindLabel(kind string) string {

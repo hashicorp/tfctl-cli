@@ -6,6 +6,7 @@ package redact
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -397,5 +398,112 @@ func TestNilRedactorIsDisabled(t *testing.T) {
 	}
 	if r.Count() != 0 {
 		t.Errorf("Count() = %d, want 0", r.Count())
+	}
+	if got := r.MaskText("anything"); got != "anything" {
+		t.Errorf("MaskText() = %v, want unchanged", got)
+	}
+}
+
+func TestMaskText(t *testing.T) {
+	t.Parallel()
+
+	signedURL := "https://archivist.terraform.io/v1/object/abc?X-Amz-Signature=deadbeef1234"
+	tfeArchivistURL := "https://tfe.example.internal/_archivist/v1/object/abc-123?token=secret"
+	azureSASURL := "https://storage.blob.core.windows.net/logs/plan.log?sv=2024-01-01&sig=supersecret"
+	tfToken := "abcdefgh123456.atlasv1.abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
+	awsKey := "AKIAIOSFODNN7EXAMPLE"
+
+	t.Run("strict masks signed URLs, tokens, and AWS keys", func(t *testing.T) {
+		t.Parallel()
+		r := New(ModeStrict)
+		input := "Downloading " + signedURL + "\nTFE " + tfeArchivistURL + "\nAzure " + azureSASURL + "\nToken: " + tfToken + "\nKey: " + awsKey + "\nSafe line."
+		got := r.MaskText(input)
+		if got == input {
+			t.Fatal("expected MaskText to redact sensitive values")
+		}
+		for _, secret := range []string{signedURL, tfeArchivistURL, azureSASURL, tfToken, awsKey} {
+			if strings.Contains(got, secret) {
+				t.Errorf("MaskText left secret %q unmasked in %q", secret, got)
+			}
+		}
+		if !strings.Contains(got, "Safe line.") {
+			t.Errorf("MaskText altered safe text: %q", got)
+		}
+		if r.Count() == 0 {
+			t.Errorf("expected Count() > 0 after masking")
+		}
+	})
+
+	t.Run("known masks signed URLs only", func(t *testing.T) {
+		t.Parallel()
+		r := New(ModeKnown)
+		input := "URL=" + signedURL + " TFE=" + tfeArchivistURL + " AZ=" + azureSASURL + " AWS=" + awsKey
+		got := r.MaskText(input)
+		for _, u := range []string{signedURL, tfeArchivistURL, azureSASURL} {
+			if strings.Contains(got, u) {
+				t.Errorf("expected signed URL %q masked in ModeKnown: %q", u, got)
+			}
+		}
+		if !strings.Contains(got, awsKey) {
+			t.Errorf("expected heuristic token preserved in ModeKnown: %q", got)
+		}
+	})
+
+	t.Run("off leaves text untouched", func(t *testing.T) {
+		t.Parallel()
+		r := New(ModeOff)
+		input := "URL=" + signedURL + " AWS=" + awsKey
+		if got := r.MaskText(input); got != input {
+			t.Errorf("ModeOff altered text: %q", got)
+		}
+	})
+}
+
+func TestMaskText_Boundaries(t *testing.T) {
+	t.Parallel()
+
+	const (
+		esc    = "\x1b"
+		awsKey = "AKIAIOSFODNN7EXAMPLE"
+		pem    = "-----BEGIN RSA PRIVATE KEY-----"
+		pemEnd = "-----END RSA PRIVATE KEY-----"
+	)
+	secrets := map[string]string{
+		"aws":       awsKey,
+		"jwt":       "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2QT4",
+		"terraform": "abcdefgh123456.atlasv1.abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012345",
+		"vault":     "hvs.abcdefghijklmnopqrstuvwx",
+		"github":    "ghp_abcdefghijklmnopqrstuvwx",
+	}
+	for name, secret := range secrets {
+		for _, prefix := range []string{"", "key=", "é", esc + "[0m", esc + "[1;31m", esc + "[K", `\u001b[0m`} {
+			got := New(ModeStrict).MaskText(prefix + secret + esc + "[0m tail")
+			if want := prefix + Placeholder + esc + "[0m tail"; got != want {
+				t.Errorf("%s: MaskText() = %q, want %q", name, got, want)
+			}
+		}
+	}
+
+	tests := []struct {
+		name, input, want string
+	}{
+		{"adjacent tokens", awsKey + " " + awsKey, Placeholder + " " + Placeholder},
+		{"embedded in a word", "x" + awsKey, "x" + awsKey},
+		{"complete PEM", "a\n" + pem + "\nMIIE\n" + pemEnd + "\nb", "a\n" + Placeholder + "\nb"},
+		{"truncated PEM", "a\n" + pem + "\nMIIE\nbody", "a\n" + Placeholder},
+		{"escaped Azure SAS", `{"u":"https://a.blob.core.windows.net/x?sv=1\u0026sig=s3cret"}`, `{"u":"` + Placeholder + `"}`},
+		{"escaped CloudFront URL", `{"u":"https://d1.cloudfront.net/x?Expires=1\u0026Signature=s3cret"}`, `{"u":"` + Placeholder + `"}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := New(ModeStrict)
+			if got := r.MaskText(tc.input); got != tc.want {
+				t.Errorf("MaskText() = %q, want %q", got, tc.want)
+			}
+			if masked := tc.input != tc.want; masked != (r.Count() > 0) {
+				t.Errorf("Count() = %d with masked = %v", r.Count(), masked)
+			}
+		})
 	}
 }
