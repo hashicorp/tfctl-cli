@@ -134,6 +134,41 @@ func TestRunPlan_UnredactedFlagAndPermissionHint(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "json-output")
 	assert.Contains(t, err.Error(), "without --unredacted")
+
+	// Also verify through Command.Run that exit code is 2 and the hint is not
+	// swallowed by the generic notFoundErrorHelp handler.
+	srv := httptest.NewServer(routeMap{
+		"GET /api/v2/runs/run-404/plan": func(w http.ResponseWriter, _ *http.Request) {
+			jsonapi(w, map[string]any{
+				"data": map[string]any{
+					"id": "plan-404", "type": "plans",
+					"attributes": map[string]any{"status": "finished"},
+				},
+			})
+		},
+		"GET /api/v2/plans/plan-404/json-output": func(w http.ResponseWriter, _ *http.Request) {
+			http.NotFound(w, nil)
+		},
+	})
+	t.Cleanup(srv.Close)
+
+	cmdIO := iostreams.Test()
+	p := profile.TestProfile(t)
+	p.Hostname = srv.URL
+	inv := &cmd.Invocation{
+		IO:          cmdIO,
+		Output:      format.New(cmdIO),
+		ShutdownCtx: context.Background(),
+		Profile:     p,
+	}
+	planCmd := NewCmdRunPlan(inv)
+	root := &cmd.Command{Name: "tfctl"}
+	cmd.ConfigureRootCommand(inv, root)
+	root.AddChild(planCmd)
+
+	code := planCmd.Run([]string{"run-404", "--unredacted"}, inv)
+	assert.Equal(t, 2, code)
+	assert.Contains(t, cmdIO.Error.String(), "without --unredacted")
 }
 
 func TestRunStatus_DetailsIncludesActorsAndPassingChecks(t *testing.T) {

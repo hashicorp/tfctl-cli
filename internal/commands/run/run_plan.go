@@ -5,8 +5,11 @@ package run
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/posener/complete"
 
 	"github.com/hashicorp/tfctl-cli/internal/commands/cmdutil"
 	"github.com/hashicorp/tfctl-cli/internal/pkg/client"
@@ -44,6 +47,7 @@ func NewCmdRunPlan(inv *cmd.Invocation) *cmd.Command {
 
 		By default it reads the redacted plan endpoint ({{ template "mdCodeOrBold" "/plans/{id}/json-output-redacted" }}). Pass {{ template "mdCodeOrBold" "--unredacted" }} to request {{ template "mdCodeOrBold" "/plans/{id}/json-output" }} instead.
 		`, version.Name),
+		// Autocomplete is omitted on positional Args because run/workspace IDs are remote dynamic values.
 		Args: cmd.PositionalArguments{
 			Args: []cmd.PositionalArgument{
 				{
@@ -55,10 +59,11 @@ func NewCmdRunPlan(inv *cmd.Invocation) *cmd.Command {
 		Flags: cmd.Flags{
 			Local: []*cmd.Flag{
 				{
-					Name:        "organization",
-					Shorthand:   "o",
-					Description: "Organization name (defaults to profile or terraform cloud config context)",
-					Value:       flagvalue.Simple("", &organization),
+					Name:         "organization",
+					Shorthand:    "o",
+					Description:  "Organization name (defaults to profile or terraform cloud config context)",
+					Value:        flagvalue.Simple("", &organization),
+					Autocomplete: complete.PredictAnything,
 				},
 				{
 					Name:          "unredacted",
@@ -106,6 +111,9 @@ func runPlan(ctx context.Context, opts *PlanOpts) error {
 
 	plan, err := opts.Client.FetchRunPlan(ctx, runID, opts.Unredacted)
 	if err != nil {
+		if errors.Is(err, client.ErrPlanJSONUnavailable) {
+			return cmd.NewExitError(2, err)
+		}
 		return err
 	}
 

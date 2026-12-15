@@ -14,6 +14,10 @@ import (
 	tfe "github.com/hashicorp/go-tfe/v2"
 )
 
+// ErrPlanJSONUnavailable is returned when a plan's JSON output endpoint
+// responds with 403 or 404 (not yet generated or insufficient permissions).
+var ErrPlanJSONUnavailable = errors.New("plan JSON output unavailable")
+
 // PlanResourceChange summarizes a single planned resource action from plan JSON.
 type PlanResourceChange struct {
 	Address string   `json:"address"`
@@ -119,14 +123,16 @@ func wrapPlanJSONError(planID, suffix string, unredacted bool, err error) error 
 	isNotFoundOrDenied := errors.Is(err, tfe.ErrNotFound) ||
 		(errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusNotFound || apiErr.StatusCode == http.StatusForbidden))
 
-	if isNotFoundOrDenied || err != nil {
+	if isNotFoundOrDenied {
 		hint := "the plan may not have generated JSON output yet or your token may lack read-plan permissions"
 		if unredacted {
 			hint += "; retry without --unredacted to use json-output-redacted"
 		}
-		return fmt.Errorf("could not fetch /plans/%s/%s (%s): %w", planID, suffix, hint, err)
+		// Wrap ErrPlanJSONUnavailable rather than tfe.ErrNotFound so the CLI
+		// error handler prints this specific hint instead of the generic 404 text.
+		return fmt.Errorf("%w: could not fetch /plans/%s/%s (%s): %v", ErrPlanJSONUnavailable, planID, suffix, hint, err)
 	}
-	return nil
+	return fmt.Errorf("could not fetch /plans/%s/%s: %w", planID, suffix, err)
 }
 
 func parsePlanChanges(raw map[string]any, out *RunPlan) {
