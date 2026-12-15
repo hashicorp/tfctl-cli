@@ -24,6 +24,10 @@ func NewCmdRun(inv *cmd.Invocation) *cmd.Command {
 	cmd.AddChild(NewCmdRunStatus(inv))
 	cmd.AddChild(NewCmdRunStart(inv))
 	cmd.AddChild(NewCmdRunLogs(inv))
+	cmd.AddChild(NewCmdRunApply(inv))
+	cmd.AddChild(NewCmdRunCancel(inv))
+	cmd.AddChild(NewCmdRunDiscard(inv))
+	cmd.AddChild(NewCmdRunWait(inv))
 
 	// Hidden commands:
 	cmd.AddChild(NewCmdRunStatusSample(inv))
